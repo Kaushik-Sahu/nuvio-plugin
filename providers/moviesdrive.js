@@ -1,0 +1,568 @@
+/**
+ * moviesdrive - Built from src/moviesdrive/
+ * Generated: 2026-06-01T21:56:44.531Z
+ */
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __defProps = Object.defineProperties;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropDescs = Object.getOwnPropertyDescriptors;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getOwnPropSymbols = Object.getOwnPropertySymbols;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __propIsEnum = Object.prototype.propertyIsEnumerable;
+var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+var __spreadValues = (a, b) => {
+  for (var prop in b || (b = {}))
+    if (__hasOwnProp.call(b, prop))
+      __defNormalProp(a, prop, b[prop]);
+  if (__getOwnPropSymbols)
+    for (var prop of __getOwnPropSymbols(b)) {
+      if (__propIsEnum.call(b, prop))
+        __defNormalProp(a, prop, b[prop]);
+    }
+  return a;
+};
+var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var __async = (__this, __arguments, generator) => {
+  return new Promise((resolve, reject) => {
+    var fulfilled = (value) => {
+      try {
+        step(generator.next(value));
+      } catch (e) {
+        reject(e);
+      }
+    };
+    var rejected = (value) => {
+      try {
+        step(generator.throw(value));
+      } catch (e) {
+        reject(e);
+      }
+    };
+    var step = (x) => x.done ? resolve(x.value) : Promise.resolve(x.value).then(fulfilled, rejected);
+    step((generator = generator.apply(__this, __arguments)).next());
+  });
+};
+
+// src/moviesdrive/index.js
+var import_cheerio_without_node_native2 = __toESM(require("cheerio-without-node-native"));
+
+// src/moviesdrive/constants.js
+var DOMAINS_URL = "https://raw.githubusercontent.com/phisher98/TVVVV/refs/heads/main/domains.json";
+var HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Cache-Control": "max-age=0",
+  "Connection": "keep-alive"
+};
+
+// src/moviesdrive/utils.js
+var import_cheerio_without_node_native = __toESM(require("cheerio-without-node-native"));
+var cachedMainUrl = "";
+function getMainUrl() {
+  return __async(this, null, function* () {
+    if (cachedMainUrl)
+      return cachedMainUrl;
+    try {
+      const response = yield fetch(DOMAINS_URL, { headers: { "User-Agent": "Mozilla/5.0" } });
+      const data = yield response.json();
+      cachedMainUrl = data.moviesdrive || "https://new3.moviesdrives.my";
+      return cachedMainUrl;
+    } catch (e) {
+      return "https://new3.moviesdrives.my";
+    }
+  });
+}
+function hubCloudExtractor(url, referer) {
+  return __async(this, null, function* () {
+    var _a;
+    try {
+      let currentUrl = url.replace("hubcloud.ink", "hubcloud.dad");
+      const pageResponse = yield fetch(currentUrl, { headers: __spreadProps(__spreadValues({}, HEADERS), { Referer: referer }) });
+      let pageData = yield pageResponse.text();
+      let finalUrl = currentUrl;
+      if (!currentUrl.includes("hubcloud.php")) {
+        let nextHref = "";
+        const $first = import_cheerio_without_node_native.default.load(pageData);
+        const downloadBtn = $first("#download");
+        if (downloadBtn.length) {
+          nextHref = downloadBtn.attr("href");
+        } else {
+          const scriptUrlMatch = pageData.match(/var url = '([^']*)'/);
+          if (scriptUrlMatch)
+            nextHref = scriptUrlMatch[1];
+        }
+        if (nextHref) {
+          if (!nextHref.startsWith("http")) {
+            const urlObj = new URL(currentUrl);
+            nextHref = `${urlObj.protocol}//${urlObj.hostname}/${nextHref.replace(/^\//, "")}`;
+          }
+          finalUrl = nextHref;
+          const secondResponse = yield fetch(finalUrl, { headers: __spreadProps(__spreadValues({}, HEADERS), { Referer: currentUrl }) });
+          pageData = yield secondResponse.text();
+        }
+      }
+      const $ = import_cheerio_without_node_native.default.load(pageData);
+      const size = $("i#size").text().trim();
+      const header = $("div.card-header").text().trim();
+      const qualityStr = (_a = header.match(/(\d{3,4})[pP]/)) == null ? void 0 : _a[1];
+      const quality = qualityStr ? parseInt(qualityStr) : 1080;
+      const links = [];
+      const elements = $("a.btn").get();
+      for (const element of elements) {
+        const link = $(element).attr("href");
+        const text = $(element).text().toLowerCase();
+        if (text.includes("download file") || text.includes("fsl server") || text.includes("s3 server") || text.includes("fslv2") || text.includes("mega server") || link && link.includes("r2.dev")) {
+          let label = "HubCloud";
+          if (link && link.includes("r2.dev"))
+            label = "Direct R2";
+          else if (link && link.includes("workers.dev"))
+            label = "ZipDisk Server";
+          else if (text.includes("fsl server"))
+            label = "HubCloud - FSL";
+          else if (text.includes("s3 server"))
+            label = "HubCloud - S3";
+          else if (text.includes("fslv2"))
+            label = "HubCloud - FSLv2";
+          else if (text.includes("mega server"))
+            label = "HubCloud - Mega";
+          links.push({ name: label, quality, url: link, size });
+        }
+      }
+      return links;
+    } catch (e) {
+      return [];
+    }
+  });
+}
+function loadExtractor(url, referer) {
+  return __async(this, null, function* () {
+    try {
+      const hostname = new URL(url).hostname;
+      if (hostname.includes("hubcloud"))
+        return yield hubCloudExtractor(url, referer);
+      if (hostname.includes("gdflix") || hostname.includes("gdlink"))
+        return [{ name: "Google Drive", quality: 1080, url }];
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+}
+
+// src/moviesdrive/index.js
+function getStreams(tmdbId, mediaType, seasonNum = 1, episodeNum = 1) {
+  return __async(this, null, function* () {
+    var _a;
+    console.log(`[MoviesDrive] Querying streams for TMDB: ${tmdbId}, Type: ${mediaType}`);
+    const tmdbApiKey = "1865f43a0549ca50d341dd9ab8b29f49";
+    const tmdbUrl = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}?api_key=${tmdbApiKey}&append_to_response=external_ids`;
+    const tmdbRes = yield fetch(tmdbUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Connection": "keep-alive"
+      }
+    });
+    const tmdbData = yield tmdbRes.json();
+    const imdbId = (_a = tmdbData.external_ids) == null ? void 0 : _a.imdb_id;
+    if (!imdbId) {
+      console.error("[MoviesDrive] Failed to get IMDB ID");
+      return [];
+    }
+    const mainUrl = yield getMainUrl();
+    const searchUrl = `${mainUrl}/search.php?q=${imdbId}`;
+    try {
+      console.log(`[MoviesDrive] Searching at: ${searchUrl}`);
+      const searchRes = yield fetch(searchUrl, { headers: HEADERS });
+      if (!searchRes.ok) {
+        console.error(`[MoviesDrive] Search request failed: ${searchRes.status}`);
+        return [];
+      }
+      const searchData = yield searchRes.json();
+      if (!searchData.hits || searchData.hits.length === 0) {
+        console.log("[MoviesDrive] No hits found");
+        return [];
+      }
+      const match = searchData.hits.map((h) => h.document).find((d) => d.imdb_id === imdbId);
+      if (!match) {
+        console.log("[MoviesDrive] No exact IMDB match found");
+        return [];
+      }
+      const permalink = match.permalink;
+      const href = permalink.startsWith("http") ? permalink : `${mainUrl}${permalink}`;
+      const pageRes = yield fetch(href, { headers: HEADERS });
+      const pageHtml = yield pageRes.text();
+      const $ = import_cheerio_without_node_native2.default.load(pageHtml);
+      const allLinks = [];
+      if (mediaType === "movie") {
+        const downloadLinks = $("h5 > a").map((i, el) => $(el).attr("href")).get();
+        for (const dLink of [...new Set(downloadLinks)]) {
+          const extracted = yield extractMdrive(dLink);
+          for (const server of extracted) {
+            const streams = yield loadExtractor(server, href);
+            allLinks.push(...streams.map((s) => __spreadProps(__spreadValues({}, s), {
+              title: `${tmdbData.title || tmdbData.name} - ${s.name} [${s.quality}p]`,
+              provider: "moviesdrive"
+            })));
+          }
+        }
+      } else {
+        const stag = `Season ${seasonNum}`;
+        const sep = `Ep${String(episodeNum).padStart(2, "0")}|Ep${episodeNum}`;
+        const entries = $("h5").filter((i, el) => new RegExp(stag, "i").test($(el).text()));
+        for (const entry of entries.get()) {
+          const nextHref = $(entry).next().find("a").attr("href");
+          if (nextHref) {
+            const epPageRes = yield fetch(nextHref, { headers: HEADERS });
+            const epPageHtml = yield epPageRes.text();
+            const $ep = import_cheerio_without_node_native2.default.load(epPageHtml);
+            const epEntries = $ep("h5").filter((i, el) => new RegExp(sep, "i").test($ep(el).text()));
+            for (const epEntry of epEntries.get()) {
+              const link1 = $ep(epEntry).next().find("a").attr("href");
+              const link2 = $ep(epEntry).next().next().find("a").attr("href");
+              const epLinks = [link1, link2].filter((l) => !!l);
+              for (const epLink of epLinks) {
+                const streams = yield loadExtractor(epLink, nextHref);
+                allLinks.push(...streams.map((s) => __spreadProps(__spreadValues({}, s), {
+                  title: `${tmdbData.title || tmdbData.name} S${seasonNum}E${episodeNum} - ${s.name} [${s.quality}p]`,
+                  provider: "moviesdrive"
+                })));
+              }
+            }
+          }
+        }
+      }
+      return allLinks;
+    } catch (e) {
+      console.error("[MoviesDrive] Error:", e.message);
+      return [];
+    }
+  });
+}
+function extractMdrive(url) {
+  return __async(this, null, function* () {
+    try {
+      const res = yield fetch(url, { headers: __spreadProps(__spreadValues({}, HEADERS), { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }) });
+      const html = yield res.text();
+      if (url.includes("search-recover.php")) {
+        const qMatch = html.match(/const Q_INITIAL\s*=\s*"([^"]+)"/);
+        const tokenMatch = html.match(/const FROM_AC_TOKEN\s*=\s*"([^"]+)"/);
+        if (qMatch && tokenMatch) {
+          const apiBase = url.split("?")[0];
+          const searchParams = new URLSearchParams({
+            api: "search",
+            q: qMatch[1],
+            page: "1",
+            from_ac: tokenMatch[1]
+          });
+          const apiRes = yield fetch(`${apiBase}?${searchParams.toString()}`, {
+            headers: __spreadProps(__spreadValues({}, HEADERS), { "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" })
+          });
+          const data = yield apiRes.json();
+          if (data.hits) {
+            return data.hits.map((h) => h.url).filter((u) => !!u);
+          }
+        }
+      }
+      const $ = import_cheerio_without_node_native2.default.load(html);
+      const regex = /hubcloud|gdflix|gdlink/i;
+      return $("a[href]").map((i, el) => $(el).attr("href")).get().filter((href) => regex.test(href));
+    } catch (e) {
+      return [];
+    }
+  });
+}
+module.exports = { getStreams };
+
+// === Nuvio Custom Plugin Enhancer (Quality Filter, Best-First Sort, Link Verify, Top-N Cap, Audio Language) ===
+(function () {
+  var __marker = "__nuvioEnhancedApplied";
+  if (typeof globalThis !== "undefined" && globalThis[__marker]) return;
+  if (typeof globalThis !== "undefined") globalThis[__marker] = true;
+
+  var __origGetStreams = (typeof module !== "undefined" && module.exports && module.exports.getStreams) || (typeof globalThis !== "undefined" && globalThis.getStreams);
+  var __origOnSettings = (typeof module !== "undefined" && module.exports && module.exports.onSettings) || (typeof globalThis !== "undefined" && globalThis.onSettings);
+
+  function __getSettings() {
+    var raw = (typeof globalThis !== "undefined" && globalThis.SCRAPER_SETTINGS) || {};
+    var maxPerRaw = raw.maxPerQuality !== undefined ? String(raw.maxPerQuality).trim().toLowerCase() : "2";
+    var maxPerQuality = 2;
+    if (maxPerRaw === "all" || maxPerRaw === "0") {
+      maxPerQuality = 0;
+    } else if (maxPerRaw !== "") {
+      var parsed = parseInt(maxPerRaw, 10);
+      if (!isNaN(parsed) && parsed > 0) maxPerQuality = parsed;
+    }
+    return {
+      q2160: raw.q2160 !== false,
+      q1440: raw.q1440 !== false,
+      q1080: raw.q1080 !== false,
+      q720: raw.q720 !== false,
+      q480: raw.q480 !== false,
+      maxPerQuality: maxPerQuality,
+      verifyLinks: raw.verifyLinks !== false
+    };
+  }
+
+  function __qualityRank(qualityStr, title, name) {
+    var q = String(qualityStr || "").toUpperCase();
+    if (q === "4K" || q.indexOf("2160") >= 0) return 2160;
+    if (q === "2K" || q.indexOf("1440") >= 0) return 1440;
+    if (q.indexOf("1080") >= 0) return 1080;
+    if (q.indexOf("720") >= 0) return 720;
+    if (q.indexOf("480") >= 0) return 480;
+    var text = (String(title || "") + " " + String(name || "")).toUpperCase();
+    if (/\b(2160P|4K)\b/.test(text)) return 2160;
+    if (/\b1440P\b/.test(text)) return 1440;
+    if (/\b1080P\b/.test(text)) return 1080;
+    if (/\b720P\b/.test(text)) return 720;
+    if (/\b480P\b/.test(text)) return 480;
+    return 0;
+  }
+
+  function __qualityLabel(rank, origQuality) {
+    if (rank >= 2160) return "4K";
+    if (rank >= 1440) return "2K";
+    if (rank >= 1080) return "1080p";
+    if (rank >= 720) return "720p";
+    if (rank >= 480) return "480p";
+    return origQuality ? String(origQuality) : "Auto";
+  }
+
+  function __isQualityAllowed(rank, settings) {
+    if (rank >= 2160) return settings.q2160;
+    if (rank >= 1440) return settings.q1440;
+    if (rank >= 1080) return settings.q1080;
+    if (rank >= 720) return settings.q720;
+    if (rank >= 480) return settings.q480;
+    return true;
+  }
+
+  function __serverPriority(name, title) {
+    var s = (String(name || "") + " " + String(title || "")).toLowerCase();
+    if (s.indexOf("fslv2") >= 0) return 10;
+    if (s.indexOf("fsl") >= 0) return 9;
+    if (s.indexOf("direct r2") >= 0 || s.indexOf("watch online") >= 0) return 8;
+    if (s.indexOf("10gbps") >= 0) return 7;
+    if (s.indexOf("pixeldrain") >= 0) return 6;
+    if (s.indexOf("zipdisk") >= 0) return 5;
+    return 3;
+  }
+
+  function __parseSizeBytes(sizeStr) {
+    var m = String(sizeStr || "").match(/([\d.]+)\s*(TB|GB|MB|KB)/i);
+    if (!m) return 0;
+    var mult = { TB: 1099511627776, GB: 1073741824, MB: 1048576, KB: 1024 };
+    return parseFloat(m[1]) * (mult[m[2].toUpperCase()] || 0);
+  }
+
+  function __extractAudioLanguages(title, name) {
+    var sources = [String(title || ""), String(name || "")];
+    var patterns = [
+      ["Hindi", /\b(hindi|hin)\b/i],
+      ["English", /\b(english|eng)\b/i],
+      ["Malayalam", /\b(malayalam|mal)\b/i],
+      ["Tamil", /\b(tamil|tam)\b/i],
+      ["Telugu", /\b(telugu|tel)\b/i],
+      ["Kannada", /\b(kannada|kan)\b/i],
+      ["Punjabi", /\bpunjabi\b/i],
+      ["Marathi", /\bmarathi\b/i],
+      ["Bengali", /\b(bengali|bangla)\b/i],
+      ["Japanese", /\b(japanese|jap|jpn|sub|dub)\b/i],
+      ["Korean", /\b(korean|kor)\b/i],
+      ["Spanish", /\b(spanish|spa)\b/i],
+      ["French", /\b(french|fre|fra)\b/i],
+      ["German", /\b(german|ger|deu)\b/i],
+      ["Arabic", /\b(arabic|ara)\b/i]
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var text = sources[i];
+      if (!text) continue;
+      var found = [];
+      for (var j = 0; j < patterns.length; j++) {
+        if (patterns[j][1].test(text) && found.indexOf(patterns[j][0]) < 0) {
+          found.push(patterns[j][0]);
+        }
+      }
+      var isMulti = /\b(multi[\s.-]?audio|multi)\b/i.test(text);
+      var isDual = /\bdual[\s.-]?audio\b/i.test(text);
+      if (found.length > 0) {
+        if (isMulti && found.length === 1) return found[0] + " (Multi Audio)";
+        if (isDual && found.length === 1) return found[0] + " (Dual Audio)";
+        return found.join(" + ");
+      }
+      if (isMulti) return "Multi Audio";
+      if (isDual) return "Dual Audio";
+    }
+    return undefined;
+  }
+
+  async function __verifyUrl(url, extraHeaders, timeoutMs) {
+    if (!url) return false;
+    if (/^magnet:/i.test(url)) return true;
+    if (!/^https?:\/\//i.test(url)) return false;
+    var reqHeaders = Object.assign({
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }, extraHeaders || {});
+
+    async function probe(method, headers) {
+      var timerId;
+      var timeoutPromise = new Promise(function (_, reject) {
+        timerId = setTimeout(function () { reject(new Error("timeout")); }, timeoutMs || 5000);
+      });
+      try {
+        var resp = await Promise.race([fetch(url, { method: method, headers: headers }), timeoutPromise]);
+        clearTimeout(timerId);
+        var ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
+        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false };
+        if (resp.ok || resp.status === 206) return { ok: true, retryGet: false };
+        return {
+          ok: false,
+          retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403)
+        };
+      } catch (e) {
+        clearTimeout(timerId);
+        return { ok: false, retryGet: false };
+      }
+    }
+
+    var headRes = await probe("HEAD", reqHeaders);
+    if (headRes.ok) return true;
+    if (headRes.retryGet) {
+      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+      return getRes.ok;
+    }
+    return false;
+  }
+
+  async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {
+    if (typeof __origGetStreams !== "function") return [];
+    var settings = __getSettings();
+    var raw = await __origGetStreams(tmdbId, mediaType, season, episode);
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+
+    var normalized = raw
+      .filter(function (s) { return s && s.url; })
+      .map(function (s) {
+        var rank = __qualityRank(s.quality, s.title, s.name);
+        var qLabel = __qualityLabel(rank, s.quality);
+        var lang = (s.language && String(s.language).trim()) ? s.language : __extractAudioLanguages(s.title, s.name);
+        return {
+          stream: Object.assign({}, s, {
+            quality: qLabel,
+            language: lang || undefined
+          }),
+          rank: rank,
+          serverRank: __serverPriority(s.name, s.title),
+          sizeBytes: __parseSizeBytes(s.size),
+          origName: String(s.name || s.provider || "Stream")
+        };
+      })
+      .filter(function (item) {
+        return __isQualityAllowed(item.rank, settings);
+      });
+
+    normalized.sort(function (a, b) {
+      if (b.rank !== a.rank) return b.rank - a.rank;
+      if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
+      return b.sizeBytes - a.sizeBytes;
+    });
+
+    if (settings.verifyLinks && normalized.length > 0) {
+      var checks = await Promise.all(normalized.map(function (item) {
+        return __verifyUrl(item.stream.url, item.stream.headers, 5000);
+      }));
+      normalized = normalized.filter(function (_, idx) { return checks[idx]; });
+    }
+
+    if (settings.maxPerQuality > 0) {
+      var counts = {};
+      normalized = normalized.filter(function (item) {
+        var key = item.stream.quality || "Auto";
+        var c = counts[key] || 0;
+        if (c >= settings.maxPerQuality) return false;
+        counts[key] = c + 1;
+        return true;
+      });
+    }
+
+    return normalized.map(function (item, idx) {
+      var prefix = "[" + String(idx + 1).padStart(2, "0") + "] ";
+      var cleanOrig = item.origName.replace(/^\[\d+\]\s*/, "");
+      return Object.assign({}, item.stream, {
+        name: prefix + item.stream.quality + " • " + cleanOrig
+      });
+    });
+  }
+
+  async function __enhancedOnSettings() {
+    var base = [];
+    if (typeof __origOnSettings === "function") {
+      try {
+        var existing = await __origOnSettings();
+        if (Array.isArray(existing)) base = existing.slice();
+      } catch (e) {}
+    }
+    var existingKeys = {};
+    for (var i = 0; i < base.length; i++) {
+      if (base[i] && base[i].key) existingKeys[base[i].key] = true;
+    }
+    var additions = [];
+    if (!existingKeys.q2160) additions.push({ type: "toggle", key: "q2160", label: "Include 4K (2160p)", defaultValue: true });
+    if (!existingKeys.q1080) additions.push({ type: "toggle", key: "q1080", label: "Include 1080p", defaultValue: true });
+    if (!existingKeys.q720) additions.push({ type: "toggle", key: "q720", label: "Include 720p", defaultValue: true });
+    if (!existingKeys.q480) additions.push({ type: "toggle", key: "q480", label: "Include 480p", defaultValue: true });
+    if (!existingKeys.maxPerQuality) {
+      additions.push({
+        type: "text",
+        key: "maxPerQuality",
+        label: "Max Links Per Resolution",
+        placeholder: "2",
+        description: "Enter how many best working links to show per resolution (e.g. 1, 2, 4). Enter 0 or all to show all; blank defaults to 2."
+      });
+    }
+    if (!existingKeys.verifyLinks) {
+      additions.push({
+        type: "toggle",
+        key: "verifyLinks",
+        label: "Verify Working Links",
+        defaultValue: true,
+        description: "Checks extracted stream URLs before displaying them and hides broken/HTML error links."
+      });
+    }
+    if (additions.length > 0) {
+      base.push({ type: "header", label: "Stream Filtering & Ordering" });
+      base = base.concat(additions);
+    }
+    return base;
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports.getStreams = __enhancedGetStreams;
+    module.exports.onSettings = __enhancedOnSettings;
+  }
+  if (typeof globalThis !== "undefined") {
+    globalThis.getStreams = __enhancedGetStreams;
+    globalThis.onSettings = __enhancedOnSettings;
+  }
+})();

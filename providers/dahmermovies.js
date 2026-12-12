@@ -1,0 +1,724 @@
+// Dahmer Movies Scraper for Nuvio Local Scrapers
+// React Native compatible version
+
+// Settings layout
+async function onSettings() {
+    return [
+        { type: "header", label: "Quality Preferences" },
+        { type: "toggle", key: "q2160", label: "Enable 4K (2160p)", defaultValue: true },
+        { type: "toggle", key: "q1440", label: "Enable 2K (1440p)", defaultValue: true },
+        { type: "toggle", key: "q1080", label: "Enable FHD (1080p)", defaultValue: true },
+        { type: "toggle", key: "q720", label: "Enable HD (720p)", defaultValue: true },
+        { type: "toggle", key: "q480", label: "Enable SD (480p)", defaultValue: true }
+    ];
+}
+
+// Constants
+const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
+const DAHMER_MOVIES_API = 'https://a.111477.xyz';
+const TIMEOUT = 60000; // 60 seconds
+
+// Quality mapping
+const Qualities = {
+    Unknown: 0,
+    P144: 144,
+    P240: 240,
+    P360: 360,
+    P480: 480,
+    P720: 720,
+    P1080: 1080,
+    P1440: 1440,
+    P2160: 2160
+};
+
+// Helper function to make HTTP requests
+function makeRequest(url, options = {}) {
+    const requestOptions = {
+        timeout: TIMEOUT,
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.5',
+            'Connection': 'keep-alive',
+            ...options.headers
+        },
+        ...options
+    };
+
+    return fetch(url, requestOptions).then(function (response) {
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+        return response;
+    });
+}
+
+// Utility functions
+function getEpisodeSlug(season = null, episode = null) {
+    if (season === null && episode === null) {
+        return ['', ''];
+    }
+    const seasonSlug = season < 10 ? `0${season}` : `${season}`;
+    const episodeSlug = episode < 10 ? `0${episode}` : `${episode}`;
+    return [seasonSlug, episodeSlug];
+}
+
+function getIndexQuality(str) {
+    if (!str) return Qualities.Unknown;
+    const match = str.match(/(\d{3,4})[pP]/);
+    return match ? parseInt(match[1]) : Qualities.Unknown;
+}
+
+// Extract quality with codec information
+function getQualityWithCodecs(str) {
+    if (!str) return 'Unknown';
+
+    // Extract base quality (resolution)
+    const qualityMatch = str.match(/(\d{3,4})[pP]/);
+    const baseQuality = qualityMatch ? `${qualityMatch[1]}p` : 'Unknown';
+
+    // Extract codec information (excluding HEVC and bit depth)
+    const codecs = [];
+    const lowerStr = str.toLowerCase();
+
+    // HDR formats
+    if (lowerStr.includes('dv') || lowerStr.includes('dolby vision')) codecs.push('DV');
+    if (lowerStr.includes('hdr10+')) codecs.push('HDR10+');
+    else if (lowerStr.includes('hdr10') || lowerStr.includes('hdr')) codecs.push('HDR');
+
+    // Special formats
+    if (lowerStr.includes('remux')) codecs.push('REMUX');
+    if (lowerStr.includes('imax')) codecs.push('IMAX');
+
+    // Combine quality with codecs using pipeline separator
+    if (codecs.length > 0) {
+        return `${baseQuality} | ${codecs.join(' | ')}`;
+    }
+
+    return baseQuality;
+}
+
+function getIndexQualityTags(str, fullTag = false) {
+    if (!str) return '';
+
+    if (fullTag) {
+        const match = str.match(/(.*)\.(?:mkv|mp4|avi)/i);
+        return match ? match[1].trim() : str;
+    } else {
+        const match = str.match(/\d{3,4}[pP]\.?(.*?)\.(mkv|mp4|avi)/i);
+        return match ? match[1].replace(/\./g, ' ').trim() : str;
+    }
+}
+
+function encodeUrl(url) {
+    try {
+        return encodeURI(url);
+    } catch (e) {
+        return url;
+    }
+}
+
+function decode(input) {
+    try {
+        return decodeURIComponent(input);
+    } catch (e) {
+        return input;
+    }
+}
+
+// Function to resolve redirects and get the final direct URL
+function resolveFinalUrl(startUrl) {
+    const maxRedirects = 5;
+    const referer = 'https://a.111477.xyz/';
+    const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36';
+
+    function attemptResolve(url, count, retryCount = 0) {
+        if (count >= maxRedirects) {
+            return Promise.resolve(url.includes('111477.xyz') ? null : url);
+        }
+
+        return fetch(url, {
+            method: 'HEAD',
+            redirect: 'manual',
+            headers: {
+                'User-Agent': userAgent,
+                'Referer': referer
+            }
+        }).then(function (response) {
+            // Handle rate limiting
+            if (response.status === 429 && retryCount < 3) {
+                const waitTime = (retryCount + 1) * 3000;
+                return new Promise(resolve => setTimeout(resolve, waitTime))
+                    .then(() => attemptResolve(url, count, retryCount + 1));
+            }
+
+            if (response.status >= 300 && response.status < 400) {
+                const location = response.headers.get('location');
+                if (location) {
+                    const nextUrl = location.startsWith('http') 
+                        ? location 
+                        : new URL(location, url).href;
+                    return attemptResolve(nextUrl, count + 1);
+                }
+            }
+            
+            // If we are at a 200 OK but still on the redirector domain, it's a failure
+            if (url.includes('111477.xyz')) {
+                return null;
+            }
+
+            return url;
+        }).catch(function (error) {
+            return null;
+        });
+    }
+
+    return attemptResolve(startUrl, 0);
+}
+
+// Format file size from bytes to human readable format
+function formatFileSize(sizeText) {
+    if (!sizeText) return null;
+
+    // If it's already formatted (contains GB, MB, etc.), return as is
+    if (/\d+(\.\d+)?\s*(GB|MB|KB|TB)/i.test(sizeText)) {
+        return sizeText;
+    }
+
+    // If it's a number (bytes), convert to human readable
+    const bytes = parseInt(sizeText);
+    if (isNaN(bytes)) return sizeText;
+
+    const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+    if (bytes === 0) return '0 Bytes';
+
+    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    const size = (bytes / Math.pow(1024, i)).toFixed(2);
+
+    return `${size} ${sizes[i]}`;
+}
+
+// Parse HTML using basic string manipulation (React Native compatible)
+function parseLinks(html) {
+    const links = [];
+
+    // Parse table rows to get both links and file sizes
+    const rowRegex = /<tr[^>]*>(.*?)<\/tr>/gis;
+    let rowMatch;
+
+    while ((rowMatch = rowRegex.exec(html)) !== null) {
+        const rowContent = rowMatch[1];
+
+        // Extract link from the row
+        const linkMatch = rowContent.match(/<a[^>]*href=["']([^"']*)["'][^>]*>([^<]*)<\/a>/i);
+        if (!linkMatch) continue;
+
+        const href = linkMatch[1];
+        const text = linkMatch[2].trim();
+
+        // Skip parent directory and empty links
+        if (!text || href === '../' || text === '../') continue;
+
+        // Extract file size from the same row - try multiple patterns
+        let size = null;
+
+        // Pattern 1: DahmerMovies specific - data-sort attribute with byte size
+        const sizeMatch1 = rowContent.match(/<td[^>]*data-sort=["']?(\d+)["']?[^>]*>/i);
+        if (sizeMatch1) {
+            size = sizeMatch1[1]; // Use the data-sort value (bytes)
+        }
+
+        // Pattern 2: Standard Apache directory listing with filesize class
+        if (!size) {
+            const sizeMatch2 = rowContent.match(/<td[^>]*class=["']filesize["'][^>]*[^>]*>([^<]+)<\/td>/i);
+            if (sizeMatch2) {
+                size = sizeMatch2[1].trim();
+            }
+        }
+
+        // Pattern 3: Look for size in any td element after the link (formatted sizes)
+        if (!size) {
+            const sizeMatch3 = rowContent.match(/<\/a><\/td>\s*<td[^>]*>([^<]+(?:GB|MB|KB|B|\d+\s*(?:GB|MB|KB|B)))<\/td>/i);
+            if (sizeMatch3) {
+                size = sizeMatch3[1].trim();
+            }
+        }
+
+        // Pattern 4: Look for size anywhere in the row (more permissive)
+        if (!size) {
+            const sizeMatch4 = rowContent.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB|B|bytes?))/i);
+            if (sizeMatch4) {
+                size = sizeMatch4[1].trim();
+            }
+        }
+
+        links.push({ text, href, size });
+    }
+
+    // Fallback to simple link parsing if table parsing fails
+    if (links.length === 0) {
+        const linkRegex = /<a[^>]*href=["']([^"']*)["'][^>]*>([^<]*)<\/a>/gi;
+        let match;
+
+        while ((match = linkRegex.exec(html)) !== null) {
+            const href = match[1];
+            const text = match[2].trim();
+            if (text && href && href !== '../' && text !== '../') {
+                links.push({ text, href, size: null });
+            }
+        }
+    }
+
+    return links;
+}
+
+// Main Dahmer Movies fetcher function
+function invokeDahmerMovies(title, year, season = null, episode = null) {
+    console.log(`[DahmerMovies] Searching for: ${title} (${year})${season ? ` Season ${season}` : ''}${episode ? ` Episode ${episode}` : ''}`);
+
+    const settings = globalThis.SCRAPER_SETTINGS || {};
+    const allowed = [];
+    if (settings.q2160 !== false) allowed.push(2160);
+    if (settings.q1440 !== false) allowed.push(1440);
+    if (settings.q1080 !== false) allowed.push(1080);
+    if (settings.q720 !== false) allowed.push(720);
+    if (settings.q480 !== false) allowed.push(480);
+
+    // Construct URL based on content type (with proper encoding)
+    const encodedUrl = season === null
+        ? `${DAHMER_MOVIES_API}/movies/${encodeURIComponent(title.replace(/:/g, '') + ' (' + year + ')')}/`
+        : `${DAHMER_MOVIES_API}/tvs/${encodeURIComponent(title.replace(/:/g, ' -'))}/${encodeURIComponent('Season ' + season)}/`;
+
+    console.log(`[DahmerMovies] Fetching from: ${encodedUrl}`);
+
+    return makeRequest(encodedUrl).then(function (response) {
+        return response.text();
+    }).then(function (html) {
+        console.log(`[DahmerMovies] Response length: ${html.length}`);
+
+        // Parse HTML to extract links
+        const paths = parseLinks(html);
+        console.log(`[DahmerMovies] Found ${paths.length} total links`);
+
+        // Filter based on content type and quality settings
+        let filteredPaths;
+        if (season === null) {
+            // For movies, filter by quality
+            filteredPaths = paths.filter(path => {
+                const q = getIndexQuality(path.text);
+                return allowed.includes(q);
+            });
+            console.log(`[DahmerMovies] Filtered to ${filteredPaths.length} movie links (Allowed: ${allowed.join(', ')})`);
+        } else {
+            // For TV shows, filter by season and episode + quality
+            const [seasonSlug, episodeSlug] = getEpisodeSlug(season, episode);
+            const episodePattern = new RegExp(`S${seasonSlug}E${episodeSlug}`, 'i');
+            filteredPaths = paths.filter(path => {
+                if (!episodePattern.test(path.text)) return false;
+                
+                const q = getIndexQuality(path.text);
+                return allowed.includes(q);
+            });
+            console.log(`[DahmerMovies] Filtered to ${filteredPaths.length} TV episode links (S${seasonSlug}E${episodeSlug}, Allowed: ${allowed.join(', ')})`);
+        }
+
+        if (filteredPaths.length === 0) {
+            console.log('[DahmerMovies] No matching content found');
+            return [];
+        }
+
+        // Function to sleep/delay
+        const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+        // Process results sequentially to avoid 429 rate limiting
+        const results = [];
+        const maxLinks = 10; // Increased to 10 links
+        const pathsToProcess = filteredPaths.slice(0, maxLinks);
+        
+        async function processPaths() {
+            for (const path of pathsToProcess) {
+                const quality = getIndexQuality(path.text);
+                const qualityWithCodecs = getQualityWithCodecs(path.text);
+                const tags = getIndexQualityTags(path.text);
+
+                // Construct proper URL
+                let fullUrl;
+                if (path.href.startsWith('http')) {
+                    try {
+                        const url = new URL(path.href);
+                        fullUrl = `${url.protocol}//${url.host}${url.pathname}`;
+                    } catch (error) {
+                        fullUrl = path.href.replace(/ /g, '%20');
+                    }
+                } else if (path.href.startsWith('/')) {
+                    const urlObj = new URL(DAHMER_MOVIES_API);
+                    const encodedPath = path.href.split('/').map(p => encodeURIComponent(decode(p))).join('/');
+                    fullUrl = `${urlObj.protocol}//${urlObj.host}${encodedPath}`;
+                } else {
+                    const baseUrl = encodedUrl.endsWith('/') ? encodedUrl : encodedUrl + '/';
+                    const encodedPath = path.href.split('/').map(p => encodeURIComponent(decode(p))).join('/');
+                    fullUrl = baseUrl + encodedPath;
+                }
+
+                try {
+                    const finalUrl = await resolveFinalUrl(fullUrl);
+                    if (finalUrl) {
+                        results.push({
+                            name: "DahmerMovies",
+                            title: path.text,
+                            url: finalUrl,
+                            quality: qualityWithCodecs,
+                            size: formatFileSize(path.size),
+                            type: "direct",
+                            headers: {
+                                'User-Agent': 'Mozilla/5.0 (Android) ExoPlayer',
+                                'Referer': DAHMER_MOVIES_API + '/'
+                            },
+                            provider: "dahmermovies",
+                            filename: path.text
+                        });
+                    }
+                    
+                    // 1.5 second delay to balance speed and safety
+                    await sleep(1500);
+                } catch (e) {
+                    console.log(`[DahmerMovies] Failed to resolve ${fullUrl}`);
+                }
+            }
+            
+            // Sort by quality (highest first)
+            results.sort((a, b) => {
+                const qualityA = getIndexQuality(a.filename);
+                const qualityB = getIndexQuality(b.filename);
+                return qualityB - qualityA;
+            });
+
+            console.log(`[DahmerMovies] Successfully processed ${results.length} streams`);
+            return results;
+        }
+
+        return processPaths();
+
+    }).catch(function (error) {
+        if (error.name === 'AbortError') {
+            console.log('[DahmerMovies] Request timeout - server took too long to respond');
+        } else {
+            console.log(`[DahmerMovies] Error: ${error.message}`);
+        }
+        return [];
+    });
+}
+
+// Main function to get streams for TMDB content
+function getStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = null) {
+    console.log(`[DahmerMovies] Fetching streams for TMDB ID: ${tmdbId}, Type: ${mediaType}${seasonNum ? `, S${seasonNum}E${episodeNum}` : ''}`);
+
+    // Get TMDB info
+    const tmdbUrl = `https://api.themoviedb.org/3/${mediaType === 'tv' ? 'tv' : 'movie'}/${tmdbId}?api_key=${TMDB_API_KEY}`;
+    return makeRequest(tmdbUrl).then(function (tmdbResponse) {
+        return tmdbResponse.json();
+    }).then(function (tmdbData) {
+        const title = mediaType === 'tv' ? tmdbData.name : tmdbData.title;
+        const year = mediaType === 'tv' ? tmdbData.first_air_date?.substring(0, 4) : tmdbData.release_date?.substring(0, 4);
+
+        if (!title) {
+            throw new Error('Could not extract title from TMDB response');
+        }
+
+        console.log(`[DahmerMovies] TMDB Info: "${title}" (${year})`);
+
+        // Call the main scraper function
+        return invokeDahmerMovies(
+            title,
+            year ? parseInt(year) : null,
+            seasonNum,
+            episodeNum
+        );
+
+    }).catch(function (error) {
+        console.error(`[DahmerMovies] Error in getStreams: ${error.message}`);
+        return [];
+    });
+}
+
+// Export the main function
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { getStreams, onSettings };
+} else {
+    // For React Native environment
+    global.getStreams = getStreams;
+    global.onSettings = onSettings;
+}
+
+// === Nuvio Custom Plugin Enhancer (Quality Filter, Best-First Sort, Link Verify, Top-N Cap, Audio Language) ===
+(function () {
+  var __marker = "__nuvioEnhancedApplied";
+  if (typeof globalThis !== "undefined" && globalThis[__marker]) return;
+  if (typeof globalThis !== "undefined") globalThis[__marker] = true;
+
+  var __origGetStreams = (typeof module !== "undefined" && module.exports && module.exports.getStreams) || (typeof globalThis !== "undefined" && globalThis.getStreams);
+  var __origOnSettings = (typeof module !== "undefined" && module.exports && module.exports.onSettings) || (typeof globalThis !== "undefined" && globalThis.onSettings);
+
+  function __getSettings() {
+    var raw = (typeof globalThis !== "undefined" && globalThis.SCRAPER_SETTINGS) || {};
+    var maxPerRaw = raw.maxPerQuality !== undefined ? String(raw.maxPerQuality).trim().toLowerCase() : "2";
+    var maxPerQuality = 2;
+    if (maxPerRaw === "all" || maxPerRaw === "0") {
+      maxPerQuality = 0;
+    } else if (maxPerRaw !== "") {
+      var parsed = parseInt(maxPerRaw, 10);
+      if (!isNaN(parsed) && parsed > 0) maxPerQuality = parsed;
+    }
+    return {
+      q2160: raw.q2160 !== false,
+      q1440: raw.q1440 !== false,
+      q1080: raw.q1080 !== false,
+      q720: raw.q720 !== false,
+      q480: raw.q480 !== false,
+      maxPerQuality: maxPerQuality,
+      verifyLinks: raw.verifyLinks !== false
+    };
+  }
+
+  function __qualityRank(qualityStr, title, name) {
+    var q = String(qualityStr || "").toUpperCase();
+    if (q === "4K" || q.indexOf("2160") >= 0) return 2160;
+    if (q === "2K" || q.indexOf("1440") >= 0) return 1440;
+    if (q.indexOf("1080") >= 0) return 1080;
+    if (q.indexOf("720") >= 0) return 720;
+    if (q.indexOf("480") >= 0) return 480;
+    var text = (String(title || "") + " " + String(name || "")).toUpperCase();
+    if (/\b(2160P|4K)\b/.test(text)) return 2160;
+    if (/\b1440P\b/.test(text)) return 1440;
+    if (/\b1080P\b/.test(text)) return 1080;
+    if (/\b720P\b/.test(text)) return 720;
+    if (/\b480P\b/.test(text)) return 480;
+    return 0;
+  }
+
+  function __qualityLabel(rank, origQuality) {
+    if (rank >= 2160) return "4K";
+    if (rank >= 1440) return "2K";
+    if (rank >= 1080) return "1080p";
+    if (rank >= 720) return "720p";
+    if (rank >= 480) return "480p";
+    return origQuality ? String(origQuality) : "Auto";
+  }
+
+  function __isQualityAllowed(rank, settings) {
+    if (rank >= 2160) return settings.q2160;
+    if (rank >= 1440) return settings.q1440;
+    if (rank >= 1080) return settings.q1080;
+    if (rank >= 720) return settings.q720;
+    if (rank >= 480) return settings.q480;
+    return true;
+  }
+
+  function __serverPriority(name, title) {
+    var s = (String(name || "") + " " + String(title || "")).toLowerCase();
+    if (s.indexOf("fslv2") >= 0) return 10;
+    if (s.indexOf("fsl") >= 0) return 9;
+    if (s.indexOf("direct r2") >= 0 || s.indexOf("watch online") >= 0) return 8;
+    if (s.indexOf("10gbps") >= 0) return 7;
+    if (s.indexOf("pixeldrain") >= 0) return 6;
+    if (s.indexOf("zipdisk") >= 0) return 5;
+    return 3;
+  }
+
+  function __parseSizeBytes(sizeStr) {
+    var m = String(sizeStr || "").match(/([\d.]+)\s*(TB|GB|MB|KB)/i);
+    if (!m) return 0;
+    var mult = { TB: 1099511627776, GB: 1073741824, MB: 1048576, KB: 1024 };
+    return parseFloat(m[1]) * (mult[m[2].toUpperCase()] || 0);
+  }
+
+  function __extractAudioLanguages(title, name) {
+    var sources = [String(title || ""), String(name || "")];
+    var patterns = [
+      ["Hindi", /\b(hindi|hin)\b/i],
+      ["English", /\b(english|eng)\b/i],
+      ["Malayalam", /\b(malayalam|mal)\b/i],
+      ["Tamil", /\b(tamil|tam)\b/i],
+      ["Telugu", /\b(telugu|tel)\b/i],
+      ["Kannada", /\b(kannada|kan)\b/i],
+      ["Punjabi", /\bpunjabi\b/i],
+      ["Marathi", /\bmarathi\b/i],
+      ["Bengali", /\b(bengali|bangla)\b/i],
+      ["Japanese", /\b(japanese|jap|jpn|sub|dub)\b/i],
+      ["Korean", /\b(korean|kor)\b/i],
+      ["Spanish", /\b(spanish|spa)\b/i],
+      ["French", /\b(french|fre|fra)\b/i],
+      ["German", /\b(german|ger|deu)\b/i],
+      ["Arabic", /\b(arabic|ara)\b/i]
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var text = sources[i];
+      if (!text) continue;
+      var found = [];
+      for (var j = 0; j < patterns.length; j++) {
+        if (patterns[j][1].test(text) && found.indexOf(patterns[j][0]) < 0) {
+          found.push(patterns[j][0]);
+        }
+      }
+      var isMulti = /\b(multi[\s.-]?audio|multi)\b/i.test(text);
+      var isDual = /\bdual[\s.-]?audio\b/i.test(text);
+      if (found.length > 0) {
+        if (isMulti && found.length === 1) return found[0] + " (Multi Audio)";
+        if (isDual && found.length === 1) return found[0] + " (Dual Audio)";
+        return found.join(" + ");
+      }
+      if (isMulti) return "Multi Audio";
+      if (isDual) return "Dual Audio";
+    }
+    return undefined;
+  }
+
+  async function __verifyUrl(url, extraHeaders, timeoutMs) {
+    if (!url) return false;
+    if (/^magnet:/i.test(url)) return true;
+    if (!/^https?:\/\//i.test(url)) return false;
+    var reqHeaders = Object.assign({
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }, extraHeaders || {});
+
+    async function probe(method, headers) {
+      var timerId;
+      var timeoutPromise = new Promise(function (_, reject) {
+        timerId = setTimeout(function () { reject(new Error("timeout")); }, timeoutMs || 5000);
+      });
+      try {
+        var resp = await Promise.race([fetch(url, { method: method, headers: headers }), timeoutPromise]);
+        clearTimeout(timerId);
+        var ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
+        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false };
+        if (resp.ok || resp.status === 206) return { ok: true, retryGet: false };
+        return {
+          ok: false,
+          retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403)
+        };
+      } catch (e) {
+        clearTimeout(timerId);
+        return { ok: false, retryGet: false };
+      }
+    }
+
+    var headRes = await probe("HEAD", reqHeaders);
+    if (headRes.ok) return true;
+    if (headRes.retryGet) {
+      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+      return getRes.ok;
+    }
+    return false;
+  }
+
+  async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {
+    if (typeof __origGetStreams !== "function") return [];
+    var settings = __getSettings();
+    var raw = await __origGetStreams(tmdbId, mediaType, season, episode);
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+
+    var normalized = raw
+      .filter(function (s) { return s && s.url; })
+      .map(function (s) {
+        var rank = __qualityRank(s.quality, s.title, s.name);
+        var qLabel = __qualityLabel(rank, s.quality);
+        var lang = (s.language && String(s.language).trim()) ? s.language : __extractAudioLanguages(s.title, s.name);
+        return {
+          stream: Object.assign({}, s, {
+            quality: qLabel,
+            language: lang || undefined
+          }),
+          rank: rank,
+          serverRank: __serverPriority(s.name, s.title),
+          sizeBytes: __parseSizeBytes(s.size),
+          origName: String(s.name || s.provider || "Stream")
+        };
+      })
+      .filter(function (item) {
+        return __isQualityAllowed(item.rank, settings);
+      });
+
+    normalized.sort(function (a, b) {
+      if (b.rank !== a.rank) return b.rank - a.rank;
+      if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
+      return b.sizeBytes - a.sizeBytes;
+    });
+
+    if (settings.verifyLinks && normalized.length > 0) {
+      var checks = await Promise.all(normalized.map(function (item) {
+        return __verifyUrl(item.stream.url, item.stream.headers, 5000);
+      }));
+      normalized = normalized.filter(function (_, idx) { return checks[idx]; });
+    }
+
+    if (settings.maxPerQuality > 0) {
+      var counts = {};
+      normalized = normalized.filter(function (item) {
+        var key = item.stream.quality || "Auto";
+        var c = counts[key] || 0;
+        if (c >= settings.maxPerQuality) return false;
+        counts[key] = c + 1;
+        return true;
+      });
+    }
+
+    return normalized.map(function (item, idx) {
+      var prefix = "[" + String(idx + 1).padStart(2, "0") + "] ";
+      var cleanOrig = item.origName.replace(/^\[\d+\]\s*/, "");
+      return Object.assign({}, item.stream, {
+        name: prefix + item.stream.quality + " • " + cleanOrig
+      });
+    });
+  }
+
+  async function __enhancedOnSettings() {
+    var base = [];
+    if (typeof __origOnSettings === "function") {
+      try {
+        var existing = await __origOnSettings();
+        if (Array.isArray(existing)) base = existing.slice();
+      } catch (e) {}
+    }
+    var existingKeys = {};
+    for (var i = 0; i < base.length; i++) {
+      if (base[i] && base[i].key) existingKeys[base[i].key] = true;
+    }
+    var additions = [];
+    if (!existingKeys.q2160) additions.push({ type: "toggle", key: "q2160", label: "Include 4K (2160p)", defaultValue: true });
+    if (!existingKeys.q1080) additions.push({ type: "toggle", key: "q1080", label: "Include 1080p", defaultValue: true });
+    if (!existingKeys.q720) additions.push({ type: "toggle", key: "q720", label: "Include 720p", defaultValue: true });
+    if (!existingKeys.q480) additions.push({ type: "toggle", key: "q480", label: "Include 480p", defaultValue: true });
+    if (!existingKeys.maxPerQuality) {
+      additions.push({
+        type: "text",
+        key: "maxPerQuality",
+        label: "Max Links Per Resolution",
+        placeholder: "2",
+        description: "Enter how many best working links to show per resolution (e.g. 1, 2, 4). Enter 0 or all to show all; blank defaults to 2."
+      });
+    }
+    if (!existingKeys.verifyLinks) {
+      additions.push({
+        type: "toggle",
+        key: "verifyLinks",
+        label: "Verify Working Links",
+        defaultValue: true,
+        description: "Checks extracted stream URLs before displaying them and hides broken/HTML error links."
+      });
+    }
+    if (additions.length > 0) {
+      base.push({ type: "header", label: "Stream Filtering & Ordering" });
+      base = base.concat(additions);
+    }
+    return base;
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports.getStreams = __enhancedGetStreams;
+    module.exports.onSettings = __enhancedOnSettings;
+  }
+  if (typeof globalThis !== "undefined") {
+    globalThis.getStreams = __enhancedGetStreams;
+    globalThis.onSettings = __enhancedOnSettings;
+  }
+})();
