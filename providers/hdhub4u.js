@@ -158,7 +158,7 @@ async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000) {
       ]);
       clearTimeout(timerId);
       const ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
-      if (ctype.toLowerCase().includes("text/html")) {
+      if (resp.ok && ctype.toLowerCase().includes("text/html")) {
         return { ok: false, retryGet: false };
       }
       if (resp.ok || resp.status === 206) {
@@ -171,13 +171,26 @@ async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000) {
     }
   }
 
-  const headRes = await probe("HEAD", reqHeaders);
-  if (headRes.ok) return true;
-  if (headRes.retryGet) {
-    const getRes = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
-    return getRes.ok;
+  const isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+  if (!isPreSignedGet) {
+    const headRes = await probe("HEAD", reqHeaders);
+    if (headRes.ok) return true;
+    if (!headRes.retryGet) return false;
   }
-  return false;
+  const getRes = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
+  return getRes.ok;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  let timerId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([fetch(url, options), timeoutPromise]);
+  } finally {
+    clearTimeout(timerId);
+  }
 }
 
 function formatBytes(bytes) {
@@ -540,9 +553,10 @@ async function search(query) {
   });
 }
 
-async function getRedirectLinks(url) {
+async function getRedirectLinks(url, depth = 0) {
   try {
-    const response = await fetch(url, { headers: HEADERS });
+    if (!url || depth > 5) return null;
+    const response = await fetchWithTimeout(url, { headers: HEADERS });
     if (!response.ok) return null;
     const doc = await response.text();
     const regex = /s\s*\(\s*['"]o['"]\s*,\s*['"]([A-Za-z0-9+/=]+)['"]|ck\s*\(\s*['"]_wp_http_\d+['"]\s*,\s*['"]([^'"]+)['"]/g;
@@ -555,7 +569,7 @@ async function getRedirectLinks(url) {
     if (!combinedString) {
       const redirectMatch = doc.match(/window\.location\.href\s*=\s*['"]([^'"]+)['"]/);
       if (redirectMatch && redirectMatch[1] && redirectMatch[1] !== url && !redirectMatch[1].includes(url)) {
-        return await getRedirectLinks(redirectMatch[1]);
+        return await getRedirectLinks(redirectMatch[1], depth + 1);
       }
       return null;
     }
@@ -567,7 +581,7 @@ async function getRedirectLinks(url) {
     const data = safeAtob(jsonObject.data || "").trim();
     const wpHttp = (jsonObject.blog_url || "").trim();
     if (wpHttp && data) {
-      const directResp = await fetch(`${wpHttp}?re=${data}`, { headers: HEADERS });
+      const directResp = await fetchWithTimeout(`${wpHttp}?re=${data}`, { headers: HEADERS });
       const html = await directResp.text();
       const $ = cheerio.load(html);
       return ($("body").text() || html).trim();
@@ -599,7 +613,7 @@ async function resolve10GbpsRedirects(startUrl) {
       return currentUrl;
     }
     try {
-      const resp = await fetch(currentUrl, {
+      const resp = await fetchWithTimeout(currentUrl, {
         method: "GET",
         headers: { "User-Agent": HEADERS["User-Agent"], "Referer": "https://gamerxyt.com/" },
         redirect: "manual"
@@ -627,7 +641,7 @@ async function vidStackExtractor(url) {
     const hash = url.split("#").pop().split("/").pop();
     const baseUrl = new URL(url).origin;
     const apiUrl = `${baseUrl}/api/v1/video?id=${hash}`;
-    const response = await fetch(apiUrl, { headers: { ...HEADERS, Referer: url } });
+    const response = await fetchWithTimeout(apiUrl, { headers: { ...HEADERS, Referer: url } });
     const encoded = (await response.text()).trim();
     const key = CryptoJS.enc.Utf8.parse("kiemtienmua911ca");
     const ivs = ["1234567890oiuytr", "0123456789abcdef"];
@@ -676,13 +690,27 @@ async function vidStackExtractor(url) {
   }
 }
 
-async function hbLinksExtractor(url) {
+async function hbLinksExtractor(url, visited = new Set(), depth = 0) {
   try {
-    const response = await fetch(url, { headers: { ...HEADERS, Referer: url } });
+    if (!url || depth > 5) return [];
+    const response = await fetchWithTimeout(url, { headers: { ...HEADERS, Referer: url } });
     const data = await response.text();
     const $ = cheerio.load(data);
-    const links = $("h3 a, h5 a, div.entry-content p a").map((_, el) => $(el).attr("href")).get();
-    const results = await Promise.all(links.map((l) => loadExtractor(l, url)));
+    const rawLinks = $("h3 a, h5 a, div.entry-content p a").map((_, el) => $(el).attr("href")).get();
+    const uniqueLinks = [...new Set(rawLinks.filter((l) => {
+      if (!l || !/^https?:\/\//i.test(l) || l === url) return false;
+      try {
+        const u = new URL(l);
+        if (u.pathname === "/" || u.pathname === "") return false;
+        if (u.hostname.includes("hblinks") && !u.pathname.includes("/archives/")) return false;
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }))];
+    const hasHubCloud = uniqueLinks.some((l) => l.includes("hubcloud"));
+    const filteredLinks = hasHubCloud ? uniqueLinks.filter((l) => !l.includes("hubdrive")) : uniqueLinks;
+    const results = await Promise.all(filteredLinks.map((l) => loadExtractor(l, url, visited, depth + 1)));
     return results.flat().map((link) => ({ ...link, source: `${link.source} Hblinks` }));
   } catch (e) {
     return [];
@@ -707,7 +735,7 @@ async function streamTapeExtractor(link) {
   try {
     const u = new URL(link);
     const targetUrl = `${u.protocol}//streamtape.com${u.pathname}${u.search}${u.hash}`;
-    const res = await fetch(targetUrl, { headers: HEADERS });
+    const res = await fetchWithTimeout(targetUrl, { headers: HEADERS });
     const data = await res.text();
     const m1 = data.match(/document\.getElementById\('videolink'\)\.innerHTML = (.*?);/);
     let videoSrc = m1 && m1[1] && m1[1].match(/'(\/\/streamtape\.com\/get_video[^']+)'/);
@@ -718,10 +746,10 @@ async function streamTapeExtractor(link) {
   }
 }
 
-async function hubCloudExtractor(url, referer) {
+async function hubCloudExtractor(url, referer, visited = new Set(), depth = 0) {
   try {
     const currentUrl = url.replace("hubcloud.ink", "hubcloud.dad");
-    const pageResponse = await fetch(currentUrl, { headers: { ...HEADERS, Referer: referer } });
+    const pageResponse = await fetchWithTimeout(currentUrl, { headers: { ...HEADERS, Referer: referer } });
     let pageData = await pageResponse.text();
     let finalUrl = currentUrl;
 
@@ -741,7 +769,7 @@ async function hubCloudExtractor(url, referer) {
           nextHref = `${urlObj.protocol}//${urlObj.hostname}/${nextHref.replace(/^\//, "")}`;
         }
         finalUrl = nextHref;
-        const secondResponse = await fetch(finalUrl, { headers: { ...HEADERS, Referer: currentUrl } });
+        const secondResponse = await fetchWithTimeout(finalUrl, { headers: { ...HEADERS, Referer: currentUrl } });
         pageData = await secondResponse.text();
       }
     }
@@ -791,7 +819,7 @@ async function hubCloudExtractor(url, referer) {
       } else if (text.includes("buzzserver") || text.includes("buzz server")) {
         if (!link.includes("fuckingfast.net")) {
           try {
-            const buzzResp = await fetch(`${link}/download`, {
+            const buzzResp = await fetchWithTimeout(`${link}/download`, {
               method: "GET",
               headers: { ...HEADERS, Referer: link },
               redirect: "manual"
@@ -819,8 +847,16 @@ async function hubCloudExtractor(url, referer) {
           size: sizeInBytes,
           fileName
         })));
-      } else if (!link.includes("magnet:") && !link.includes("t3dl.php") && link.startsWith("http")) {
-        const extracted = await loadExtractor(link, finalUrl);
+      } else if (
+        !link.includes("magnet:") &&
+        !link.includes("t3dl.php") &&
+        !link.includes("/tg/") &&
+        !link.includes("t.me/") &&
+        !link.includes("transfer.it") &&
+        !link.includes("fuckingfast.net") &&
+        link.startsWith("http")
+      ) {
+        const extracted = await loadExtractor(link, finalUrl, visited, depth + 1);
         links.push(...extracted.map((l) => ({ ...l, quality: l.quality || quality })));
       }
     }
@@ -832,7 +868,7 @@ async function hubCloudExtractor(url, referer) {
 
 async function hubCdnExtractor(url, referer) {
   try {
-    const response = await fetch(url, { headers: { ...HEADERS, Referer: referer } });
+    const response = await fetchWithTimeout(url, { headers: { ...HEADERS, Referer: referer } });
     const data = await response.text();
     const $ = cheerio.load(data);
     let scriptContent = "";
@@ -868,8 +904,10 @@ async function hubCdnExtractor(url, referer) {
   }
 }
 
-async function loadExtractor(url, referer = MAIN_URL) {
+async function loadExtractor(url, referer = MAIN_URL, visited = new Set(), depth = 0) {
   try {
+    if (!url || depth > 5 || visited.has(url)) return [];
+    visited.add(url);
     const hostname = new URL(url).hostname;
     const isRedirect =
       url.includes("?id=") ||
@@ -881,23 +919,23 @@ async function loadExtractor(url, referer = MAIN_URL) {
 
     if (isRedirect) {
       const finalLink = await getRedirectLinks(url);
-      if (finalLink && finalLink !== url) return await loadExtractor(finalLink, url);
+      if (finalLink && finalLink !== url) return await loadExtractor(finalLink, url, visited, depth + 1);
       return [];
     }
-    if (hostname.includes("hubcloud")) return await hubCloudExtractor(url, referer);
+    if (hostname.includes("hubcloud")) return await hubCloudExtractor(url, referer, visited, depth + 1);
     if (hostname.includes("hubcdn")) return await hubCdnExtractor(url, referer);
-    if (hostname.includes("hblinks") || hostname.includes("hubstream.dad")) return await hbLinksExtractor(url);
+    if (hostname.includes("hblinks") || hostname.includes("hubstream.dad")) return await hbLinksExtractor(url, visited, depth + 1);
     if (hostname.includes("hubstream") || hostname.includes("vidstack")) return await vidStackExtractor(url);
     if (hostname.includes("pixeldra")) return await pixelDrainExtractor(url);
     if (hostname.includes("streamtape")) return await streamTapeExtractor(url);
     if (hostname.includes("hubdrive")) {
-      const res = await fetch(url, { headers: { ...HEADERS, Referer: referer } });
+      const res = await fetchWithTimeout(url, { headers: { ...HEADERS, Referer: referer } });
       const data = await res.text();
       const $ = cheerio.load(data);
       const href =
         $(".btn.btn-primary.btn-user.btn-success1.m-1").attr("href") ||
         $("a:contains('HubCloud')").attr("href");
-      if (href) return await loadExtractor(href, url);
+      if (href) return await loadExtractor(href, url, visited, depth + 1);
     }
     return [];
   } catch (e) {

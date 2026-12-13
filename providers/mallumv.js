@@ -1,26 +1,37 @@
 // MalluMV scraper for Nuvio
-// Scrapes content from mallumv.fit with multi-step download link extraction
+// Scrapes content from mallumv.study with multi-step download link extraction
 
 // Constants
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c"; // This will be replaced by Nuvio
-const BASE_URL = 'https://mallumv.gay';
+const BASE_URL = 'https://mallumv.study';
 
 // Temporarily disable URL validation for faster results
 global.URL_VALIDATION_ENABLED = true;
 
 // Required headers for playback (following README format)
 const WORKING_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'video/webm,video/ogg,video/*;q=0.9,application/ogg;q=0.7,audio/*;q=0.6,*/*;q=0.5',
     'Accept-Language': 'en-US,en;q=0.9',
     'Accept-Encoding': 'identity',
-    'Origin': 'https://mallumv.gay',
-    'Referer': 'https://mallumv.gay/',
+    'Origin': 'https://mallumv.study',
+    'Referer': 'https://mallumv.study/',
     'Sec-Fetch-Dest': 'video',
     'Sec-Fetch-Mode': 'no-cors',
     'Sec-Fetch-Site': 'cross-site',
     'DNT': '1'
 };
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    return Promise.race([fetch(url, options), timeoutPromise]).then(
+        (res) => { clearTimeout(timerId); return res; },
+        (err) => { clearTimeout(timerId); throw err; }
+    );
+}
 
 // === HubCloud Extractor Functions (from DVDPlay) ===
 
@@ -113,7 +124,13 @@ function decodeFilename(filename) {
 function getFilenameFromUrl(url) {
     return new Promise((resolve) => {
         try {
-            fetch(url, { method: 'HEAD', timeout: 10000 })
+            if (/X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url)) {
+                const urlObj = new URL(url);
+                const lastPart = (urlObj.pathname.split('/').pop() || '').replace(/\.[^.]+$/, '');
+                resolve(decodeFilename(lastPart) || null);
+                return;
+            }
+            fetchWithTimeout(url, { method: 'HEAD' }, 5000)
                 .then(response => {
                     const contentDisposition = response.headers.get('content-disposition');
                     let filename = null;
@@ -166,28 +183,29 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
             if (url.indexOf('hubcloud.php') !== -1) {
                 href = url;
             } else {
-                // Check for token-based HubCloud URLs (newer format)
-                var tokenMatch = url.match(/\/video\/([^\/\?]+)(\?token=([^&\s]+))?/);
-                if (tokenMatch) {
-                    var videoId = tokenMatch[1];
-                    var token = tokenMatch[3];
-                    if (token) {
-                        // Use the token-based URL format
-                        href = origin + '/video/' + videoId + '?token=' + token;
-                    } else {
-                        // Try to find token in the page
-                        var tokenFromPage = $.html().match(/token=([^"'\s&]+)/);
-                        if (tokenFromPage) {
-                            href = origin + '/video/' + videoId + '?token=' + tokenFromPage[1];
-                        } else {
-                            href = url; // Use original URL as fallback
-                        }
-                    }
-                } else {
-                    // Traditional approach for older HubCloud formats
-                    var rawHref = $('#download').attr('href') || $('a[href*="hubcloud.php"]').attr('href') || $('.download-btn').attr('href') || $('a[href*="download"]').attr('href');
-                    if (!rawHref) throw new Error('Download element not found');
+                var rawHref = $('#download').attr('href') || $('a[href*="hubcloud.php"]').attr('href') || $('.download-btn').attr('href');
+                if (!rawHref) {
+                    var scriptUrlMatch = $.html().match(/var\s+url\s*=\s*['"]([^'"]*)['"]/);
+                    if (scriptUrlMatch && scriptUrlMatch[1]) rawHref = scriptUrlMatch[1];
+                }
+                if (rawHref) {
                     href = toAbsolute(rawHref, origin);
+                } else {
+                    var tokenMatch = url.match(/\/video\/([^\/\?]+)(\?token=([^&\s]+))?/);
+                    if (tokenMatch) {
+                        var videoId = tokenMatch[1];
+                        var token = tokenMatch[3];
+                        if (token) {
+                            href = origin + '/video/' + videoId + '?token=' + token;
+                        } else {
+                            var tokenFromPage = $.html().match(/token=([^"'\s&]+)/);
+                            href = tokenFromPage ? (origin + '/video/' + videoId + '?token=' + tokenFromPage[1]) : url;
+                        }
+                    } else {
+                        var fallbackHref = $('a[href*="download"]').attr('href');
+                        if (!fallbackHref) throw new Error('Download element not found');
+                        href = toAbsolute(fallbackHref, origin);
+                    }
                 }
             }
 
@@ -199,217 +217,100 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
             const $$ = response.secondResponse.$; // Use $$ for the second cheerio instance like 4KHDHub
             const href = response.href;
 
-            // Helper function to resolve intermediate HubCloud URLs (.fans/?id= and .workers.dev/?id=)
-            function resolveHubCloudUrl(url) {
+            function resolveHubCloudUrl(url, visited = new Set(), depth = 0) {
+                if (!url || depth >= 6 || visited.has(url)) {
+                    return Promise.resolve(url);
+                }
+                visited.add(url);
                 console.log(`[MalluMV] Resolving HubCloud URL: ${url.substring(0, 50)}...`);
 
-                // If it's already an R2 Cloudflare URL, it's already resolved
-                if (url.includes('r2.cloudflarestorage.com')) {
-                    console.log(`[MalluMV] URL already resolved (R2): ${url.substring(0, 50)}...`);
-                    return Promise.resolve(url);
-                }
-
-                // Extract the actual download URL from 360news4u.net/dl.php?link= URLs FIRST
-                if (url.includes('360news4u.net/dl.php?link=')) {
-                    console.log(`[MalluMV] 🔍 Processing 360news4u.net URL: ${url.substring(0, 100)}...`);
-                    const linkMatch = url.match(/360news4u\.net\/dl\.php\?link=([^&\s]+)/);
-                    console.log(`[MalluMV] 🔍 Regex match result:`, linkMatch);
-
-                    if (linkMatch && linkMatch[1]) {
-                        const actualUrl = decodeURIComponent(linkMatch[1]);
-                        console.log(`[MalluMV] ✅ Extracted Google Drive URL from 360news4u.net: ${actualUrl.substring(0, 80)}...`);
-                        return Promise.resolve(actualUrl);
-                    } else {
-                        console.log(`[MalluMV] ❌ Failed to extract URL from 360news4u.net link`);
-                        console.log(`[MalluMV] ❌ Full URL for debugging: ${url}`);
+                if (url.includes('link=')) {
+                    const raw = url.substring(url.indexOf('link=') + 5).split('&')[0];
+                    if (raw) {
+                        try {
+                            return Promise.resolve(decodeURIComponent(raw));
+                        } catch (e) {
+                            return Promise.resolve(raw);
+                        }
                     }
                 }
 
-                // Extract the actual download URL from gamerxyt.com/dl.php?link= URLs
-                if (url.includes('gamerxyt.com/dl.php?link=')) {
-                    console.log(`[MalluMV] 🔍 Processing gamerxyt.com URL: ${url.substring(0, 100)}...`);
-                    const linkMatch = url.match(/gamerxyt\.com\/dl\.php\?link=([^&\s]+)/);
-
-                    if (linkMatch && linkMatch[1]) {
-                        const actualUrl = decodeURIComponent(linkMatch[1]);
-                        console.log(`[MalluMV] ✅ Extracted URL from gamerxyt.com: ${actualUrl.substring(0, 80)}...`);
-                        // Recursively resolve the extracted URL to ensure it's fully resolved
-                        return resolveHubCloudUrl(actualUrl);
-                    } else {
-                        console.log(`[MalluMV] ❌ Failed to extract URL from gamerxyt.com link`);
-                    }
-                }
-
-                // If it's a direct Google Drive download URL, it might be final
-                if (url.includes('video-downloads.googleusercontent.com')) {
-                    console.log(`[MalluMV] Google Drive download URL found: ${url.substring(0, 50)}...`);
+                if (url.includes('r2.cloudflarestorage.com') || url.includes('r2.dev') || url.includes('video-downloads.googleusercontent.com')) {
                     return Promise.resolve(url);
                 }
 
-                return fetch(url, {
+                return fetchWithTimeout(url, {
                     method: 'GET',
                     headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                        'Referer': href,
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
                     },
-                    redirect: 'manual' // Don't follow redirects automatically
-                }).then(response => {
+                    redirect: 'manual'
+                }, 10000).then(response => {
                     if (response.status >= 300 && response.status < 400) {
-                        // Follow redirect manually
                         const location = response.headers.get('location');
                         if (location) {
-                            console.log(`[MalluMV] Following redirect to: ${location.substring(0, 50)}...`);
-                            // Recursively resolve the redirect URL
-                            return resolveHubCloudUrl(location);
+                            return resolveHubCloudUrl(toAbsolute(location, url), visited, depth + 1);
                         }
                     }
 
-                    // If no redirect, check if this is already a direct file URL
                     if (response.status === 200 && response.headers.get('content-type')?.includes('video/')) {
-                        console.log(`[MalluMV] Direct file URL found: ${url.substring(0, 50)}...`);
                         return url;
                     }
 
-                    // Check if it's a direct S3/R2 URL in the response
                     if (response.status === 200) {
-                        console.log(`[MalluMV] Checking for direct URL in response...`);
                         return response.text().then(text => {
-                            // Look for "Download Here" button/link (common in .fans/?id= pages)
-                            // Try multiple patterns to catch different HTML structures
-                            const downloadHerePatterns = [
-                                /<a[^>]*href=["']([^"']+)["'][^>]*>[^<]*Download Here/i,
-                                /<a[^>]*>Download Here[^<]*<\/a>/i,
-                                /href=["']([^"']+)["'][^>]*>[^<]*Download Here/i,
-                                /<a[^>]*href=["']([^"']+)["'][^>]*class[^>]*download/i,
-                                /<a[^>]*class[^>]*download[^>]*href=["']([^"']+)["']/i
-                            ];
-
-                            for (const pattern of downloadHerePatterns) {
-                                const downloadHereMatch = text.match(pattern);
-                                if (downloadHereMatch) {
-                                    // Extract href from the matched link
-                                    let downloadUrl = null;
-                                    if (downloadHereMatch[1]) {
-                                        downloadUrl = downloadHereMatch[1];
-                                    } else {
-                                        // Try to extract from the full match
-                                        const hrefMatch = downloadHereMatch[0].match(/href=["']([^"']+)["']/i);
-                                        if (hrefMatch && hrefMatch[1]) {
-                                            downloadUrl = hrefMatch[1];
-                                        }
-                                    }
-
-                                    if (downloadUrl && !downloadUrl.startsWith('#') && downloadUrl !== url) {
-                                        console.log(`[MalluMV] Found "Download Here" link: ${downloadUrl.substring(0, 50)}...`);
-                                        // Resolve relative URLs to absolute
-                                        try {
-                                            const absoluteUrl = new URL(downloadUrl, url).href;
-                                            return resolveHubCloudUrl(absoluteUrl);
-                                        } catch (e) {
-                                            return resolveHubCloudUrl(downloadUrl);
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Look for any download button/link with href
-                            const downloadLinkMatch = text.match(/<a[^>]*href=["']([^"']+)["'][^>]*>.*?[Dd]ownload/i);
-                            if (downloadLinkMatch && downloadLinkMatch[1]) {
-                                const downloadUrl = downloadLinkMatch[1];
-                                // Skip if it's a fragment, relative path without extension, or the same URL
-                                if (!downloadUrl.startsWith('#') &&
-                                    (downloadUrl.startsWith('http') || downloadUrl.includes('/') || downloadUrl.includes('.'))) {
-                                    console.log(`[MalluMV] Found download link: ${downloadUrl.substring(0, 50)}...`);
-                                    try {
-                                        const absoluteUrl = new URL(downloadUrl, url).href;
-                                        return resolveHubCloudUrl(absoluteUrl);
-                                    } catch (e) {
-                                        return resolveHubCloudUrl(downloadUrl);
-                                    }
-                                }
-                            }
-
-                            // Look for meta refresh redirects
-                            const metaRefreshMatch = text.match(/<meta[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"';]+)/i);
-                            if (metaRefreshMatch && metaRefreshMatch[1]) {
-                                const redirectUrl = metaRefreshMatch[1].trim();
-                                console.log(`[MalluMV] Found meta refresh redirect: ${redirectUrl.substring(0, 50)}...`);
-                                try {
-                                    const absoluteUrl = new URL(redirectUrl, url).href;
-                                    return resolveHubCloudUrl(absoluteUrl);
-                                } catch (e) {
-                                    return resolveHubCloudUrl(redirectUrl);
-                                }
-                            }
-
-                            // Look for JavaScript redirects (window.location, location.href, etc.)
-                            const jsRedirectMatch = text.match(/(?:window\.location|location\.href|location\.replace)\s*[=:]\s*["']([^"']+)["']/i);
-                            if (jsRedirectMatch && jsRedirectMatch[1]) {
-                                const redirectUrl = jsRedirectMatch[1];
-                                console.log(`[MalluMV] Found JavaScript redirect: ${redirectUrl.substring(0, 50)}...`);
-                                try {
-                                    const absoluteUrl = new URL(redirectUrl, url).href;
-                                    return resolveHubCloudUrl(absoluteUrl);
-                                } catch (e) {
-                                    return resolveHubCloudUrl(redirectUrl);
-                                }
-                            }
-
-                            // Look for direct download URLs in the response (R2 Cloudflare)
                             const directUrlMatch = text.match(/(https?:\/\/[^"'\s]+\.r2\.cloudflarestorage\.com[^"'\s]*)/);
-                            if (directUrlMatch) {
-                                console.log(`[MalluMV] Found direct R2 URL in response: ${directUrlMatch[1].substring(0, 50)}...`);
-                                return directUrlMatch[1];
-                            }
+                            if (directUrlMatch) return directUrlMatch[1];
 
-                            // Look for other direct download patterns (video files)
                             const otherDirectMatch = text.match(/(https?:\/\/[^"'\s]+\/[^"'\s]*\.(mkv|mp4|avi|m4v)[^"'\s]*)/i);
-                            if (otherDirectMatch) {
-                                console.log(`[MalluMV] Found direct file URL: ${otherDirectMatch[1].substring(0, 50)}...`);
-                                return otherDirectMatch[1];
+                            if (otherDirectMatch) return otherDirectMatch[1];
+
+                            const cloudStorageMatch = text.match(/(https?:\/\/[^"'\s]*(?:video-downloads\.googleusercontent\.com|pixeldra(?:in)?\.(?:net|dev)|sharepoint\.com)[^"'\s]*)/i);
+                            if (cloudStorageMatch && cloudStorageMatch[1] !== url) {
+                                return resolveHubCloudUrl(cloudStorageMatch[1], visited, depth + 1);
                             }
 
-                            // Look for Google Drive, Pixeldrain, or other cloud storage URLs
-                            const cloudStorageMatch = text.match(/(https?:\/\/[^"'\s]*(?:video-downloads\.googleusercontent\.com|pixeldrain\.(?:net|dev)|sharepoint\.com|onedrive\.live\.com)[^"'\s]*)/i);
-                            if (cloudStorageMatch) {
-                                console.log(`[MalluMV] Found cloud storage URL: ${cloudStorageMatch[1].substring(0, 50)}...`);
-                                return resolveHubCloudUrl(cloudStorageMatch[1]);
-                            }
-
-                            // Return original URL if we can't find a direct URL
-                            console.log(`[MalluMV] No direct URL found, returning original`);
                             return url;
                         });
                     }
 
-                    // Return original URL if we can't resolve it
-                    console.log(`[MalluMV] Could not resolve URL, returning original`);
                     return url;
-                }).catch(error => {
-                    console.log(`[MalluMV] Error resolving URL: ${error.message}`);
-                    return url;
-                });
+                }).catch(() => url);
             }
 
             function buildTask(buttonText, buttonLink, headerDetails, size, quality) {
                 const qualityLabel = quality ? (' - ' + quality + 'p') : ' - Unknown';
 
-                // Pixeldrain normalization (from 4KHDHub)
-                const pd = buttonLink.match(/pixeldrain\.(?:net|dev)\/u\/([a-zA-Z0-9]+)/);
-                if (pd && pd[1]) buttonLink = 'https://pixeldrain.net/api/file/' + pd[1];
+                if (buttonLink.includes('hbplay.pages.dev') && buttonLink.includes('u=')) {
+                    try {
+                        let uVal = new URL(buttonLink).searchParams.get('u') || '';
+                        uVal = uVal.replace(/-/g, '+').replace(/_/g, '/');
+                        while (uVal.length % 4 !== 0) uVal += '=';
+                        const decodedUrl = base64Decode(uVal).trim();
+                        if (/^https?:\/\//i.test(decodedUrl)) buttonLink = decodedUrl;
+                    } catch (e) {}
+                }
 
-                // Handle intermediate HubCloud URLs (.fans/?id=, .workers.dev/?id=, and redirect URLs)
-                if (buttonLink.includes('.fans/?id=') || buttonLink.includes('.workers.dev/?id=') ||
-                    buttonLink.includes('360news4u.net/dl.php') || buttonLink.includes('gamerxyt.com/dl.php')) {
+                // Pixeldrain normalization (from 4KHDHub)
+                const pd = buttonLink.match(/pixeldra(?:in)?\.(?:net|dev)\/(?:file|u)\/([a-zA-Z0-9]+)/);
+                if (pd && pd[1]) buttonLink = 'https://pixeldrain.net/api/file/' + pd[1] + '?download';
+
+                const needsResolve =
+                    buttonLink.includes('.fans/?id=') ||
+                    buttonLink.includes('.workers.dev/?id=') ||
+                    buttonLink.includes('hubcloud.mov/?id=') ||
+                    buttonLink.includes('dl.php?link=') ||
+                    buttonText.toLowerCase().includes('10gbps');
+
+                if (needsResolve) {
                     return resolveHubCloudUrl(buttonLink)
                         .then(resolvedUrl => {
-                            // If resolution failed and we still have an intermediate URL, try one more time
-                            if (resolvedUrl.includes('.workers.dev/?id=') &&
+                            if (resolvedUrl && resolvedUrl.includes('.workers.dev/?id=') &&
                                 !resolvedUrl.includes('r2.cloudflarestorage.com') &&
                                 !resolvedUrl.includes('video-downloads.googleusercontent.com') &&
-                                !resolvedUrl.includes('360news4u.net/dl.php') &&
-                                !resolvedUrl.includes('gamerxyt.com/dl.php')) {
-                                console.log(`[MalluMV] Second attempt to resolve: ${resolvedUrl.substring(0, 50)}...`);
+                                !resolvedUrl.includes('dl.php?link=')) {
                                 return resolveHubCloudUrl(resolvedUrl);
                             }
                             return resolvedUrl;
@@ -525,12 +426,12 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
                         const text = ($btn.text() || '').trim();
                         let link = $btn.attr('href');
 
-                        if (!link) return;
+                        if (!link || /magnet:|t3dl\.php|\/tg\/|t\.me\/|transfer\.it|fuckingfast\.net/i.test(link)) return;
                         link = toAbsolute(link, href);
 
                         // Only consider plausible buttons (from 4KHDHub)
-                        const isPlausible = /(hubcloud|hubdrive|pixeldrain|buzz|10gbps|workers\.dev|r2\.dev|download|api\/file)/i.test(link) ||
-                            text.toLowerCase().includes('download');
+                        const isPlausible = /(hubcloud|hubdrive|pixeldra|buzz|10gbps|workers\.dev|r2\.dev|r2\.cloudflarestorage|hbplay\.pages\.dev|download|api\/file)/i.test(link) ||
+                            text.toLowerCase().includes('download') || text.toLowerCase().includes('fsl') || text.toLowerCase().includes('10gbps');
 
                         if (!isPlausible) return;
 
@@ -541,11 +442,11 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
 
             // Fallback: whole page buttons (from 4KHDHub)
             if (tasks.length === 0) {
-                let buttons = $$.root().find('div.card-body h2 a.btn');
+                let buttons = $$('div.card-body h2 a.btn');
                 if (buttons.length === 0) {
                     const altSelectors = ['a.btn', '.btn', 'a[href]'];
                     for (const selector of altSelectors) {
-                        buttons = $$.root().find(selector);
+                        buttons = $$(selector);
                         if (buttons.length > 0) break;
                     }
                 }
@@ -560,8 +461,11 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
                     const text = ($btn.text() || '').trim();
                     let link = $btn.attr('href');
 
-                    if (!link) return;
+                    if (!link || /magnet:|t3dl\.php|\/tg\/|t\.me\/|transfer\.it|fuckingfast\.net/i.test(link)) return;
                     link = toAbsolute(link, href);
+                    const isPlausible = /(hubcloud|hubdrive|pixeldra|buzz|10gbps|workers\.dev|r2\.dev|r2\.cloudflarestorage|hbplay\.pages\.dev|api\/file)/i.test(link) ||
+                        /download|fsl|10gbps/i.test(text);
+                    if (!isPlausible) return;
 
                     tasks.push(buildTask(text, link, headerDetails, size, quality));
                 });
@@ -606,29 +510,47 @@ function calculateSimilarity(str1, str2) {
     return (maxLen - matrix[len1][len2]) / maxLen;
 }
 
-function findBestMatch(results, query) {
+function findBestMatch(results, query, targetYear = null) {
     if (!results || results.length === 0) return null;
-    if (results.length === 1) return results[0];
+    const normQuery = normalizeTitle(query);
+    const queryWords = normQuery.split(/\s+/).filter(Boolean);
+    const parsedTargetYear = targetYear ? parseInt(targetYear, 10) : null;
 
     var scored = results.map(function (r) {
+        var cleanCandidate = (r.title || '')
+            .replace(/\((?:19|20)\d{2}\).*$/, '')
+            .replace(/\[[^\]]+\]/g, '')
+            .trim();
+        var normCand = normalizeTitle(cleanCandidate || r.title);
+        var candWords = normCand.split(/\s+/).filter(Boolean);
         var score = 0;
-        if (normalizeTitle(r.title) === normalizeTitle(query)) score += 100;
-        var sim = calculateSimilarity(r.title, query); score += sim * 50;
-        if (normalizeTitle(r.title).indexOf(normalizeTitle(query)) !== -1) score += 15; // quick containment bonus
-        var lengthDiff = Math.abs(r.title.length - query.length);
-        score += Math.max(0, 10 - lengthDiff / 5);
-        if (/(19|20)\d{2}/.test(r.title)) score += 5;
-        return { item: r, score: score };
+
+        if (normCand === normQuery) score += 100;
+        var sim = calculateSimilarity(normCand, normQuery);
+        score += sim * 50;
+        if (normCand.indexOf(normQuery) !== -1) score += 20;
+        if (queryWords.length > 0 && queryWords.every(function (w) { return candWords.includes(w); })) {
+            score += 25;
+        }
+        var extraWords = candWords.filter(function (w) { return !queryWords.includes(w); });
+        score -= extraWords.length * 10;
+
+        if (parsedTargetYear) {
+            var ym = (r.title || '').match(/\b(19\d{2}|20\d{2})\b/);
+            if (ym) {
+                var diff = Math.abs(parseInt(ym[1], 10) - parsedTargetYear);
+                if (diff === 0) score += 40;
+                else if (diff === 1) score += 15;
+                else score -= 60;
+            }
+        }
+        return { item: r, score: score, sim: sim };
     });
     scored.sort(function (a, b) { return b.score - a.score; });
 
-    // Only return the best match if it has a reasonable similarity score
-    // Require at least 30% similarity or exact match to avoid wrong movies
     const bestMatch = scored[0];
-    const similarity = calculateSimilarity(bestMatch.item.title, query);
-
-    if (similarity < 0.3 && normalizeTitle(bestMatch.item.title) !== normalizeTitle(query)) {
-        console.log(`[MalluMV] Best match "${bestMatch.item.title}" has low similarity (${(similarity * 100).toFixed(1)}%) with "${query}" - rejecting`);
+    if (!bestMatch || bestMatch.score < 20) {
+        console.log(`[MalluMV] Rejecting weak best match "${bestMatch && bestMatch.item ? bestMatch.item.title : 'none'}" (score=${bestMatch ? bestMatch.score.toFixed(1) : 0}) for "${query}"`);
         return null;
     }
 
@@ -748,7 +670,7 @@ function makeHTTPRequest(url, options = {}) {
             redirect: 'follow'
         };
 
-        fetch(url, fetchOptions)
+        fetchWithTimeout(url, fetchOptions, options.timeout || 12000)
             .then(response => {
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -773,46 +695,59 @@ function makeHTTPRequest(url, options = {}) {
 
 // Search for content on MalluMV
 function searchContent(title, year, mediaType) {
-    const searchQuery = title.trim();
-    const encodedQuery = encodeURIComponent(searchQuery);
-    const searchUrl = `${BASE_URL}/search.php?q=${encodedQuery}`;
+    const cleanQuery = title.replace(/[:\-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const queries = [title.trim()];
+    if (cleanQuery && cleanQuery.toLowerCase() !== title.trim().toLowerCase()) {
+        queries.push(cleanQuery);
+    }
 
-    console.log(`[MalluMV] Searching for: "${searchQuery}" at ${searchUrl}`);
+    function runQuery(idx) {
+        if (idx >= queries.length) return Promise.resolve([]);
+        const searchQuery = queries[idx];
+        const searchUrl = `${BASE_URL}/search.php?q=${encodeURIComponent(searchQuery)}`;
+        console.log(`[MalluMV] Searching for: "${searchQuery}" at ${searchUrl}`);
 
-    return makeHTTPRequest(searchUrl)
-        .then(response => response.body)
-        .then(html => {
-            // Check if search returned "No Result Found" - if so, return empty results
-            if (html.includes('No Result Found. Showing Recent Movies:')) {
-                console.log(`[MalluMV] No exact results found for "${title}" - returning empty results`);
-                return [];
-            }
+        return makeHTTPRequest(searchUrl)
+            .then(response => response.body)
+            .then(html => {
+                if (html.includes('No Result Found. Showing Recent Movies:')) {
+                    return runQuery(idx + 1);
+                }
 
-            // Look for movie page links (without leading slash)
-            const moviePageRegex = /<a href="(movie\/\d+\/[^"]+\.xhtml)">/g;
-            const results = [];
-            let match;
+                const results = [];
+                const seen = new Set();
+                const moviePageRegex = /<a[^>]*href=["'](\/?movie\/\d+\/[^"']+\.xhtml)["'][^>]*>([\s\S]*?)<\/a>/gi;
+                let match;
 
-            while ((match = moviePageRegex.exec(html)) !== null) {
-                const movieUrl = new URL('/' + match[1], BASE_URL).href;
+                while ((match = moviePageRegex.exec(html)) !== null) {
+                    const relPath = match[1].startsWith('/') ? match[1] : '/' + match[1];
+                    const movieUrl = new URL(relPath, BASE_URL).href;
+                    if (seen.has(movieUrl)) continue;
+                    seen.add(movieUrl);
 
-                // Extract title from the link text (look for the text between <a> tags)
-                const linkTextMatch = html.substring(match.index).match(/<a href="[^"]+">\s*<p class="home">\s*<font[^>]*>\s*<b>\s*»\s*([^<]+)/);
-                const extractedTitle = linkTextMatch ? linkTextMatch[1].trim() : title;
+                    const extractedTitle = match[2]
+                        .replace(/<[^>]+>/g, ' ')
+                        .replace(/»/g, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
 
-                results.push({
-                    title: extractedTitle,
-                    url: movieUrl
-                });
-            }
+                    results.push({
+                        title: extractedTitle || searchQuery,
+                        url: movieUrl
+                    });
+                }
 
-            console.log(`[MalluMV] Found ${results.length} search results`);
-            return results;
-        })
-        .catch(error => {
-            console.log(`[MalluMV] Search failed: ${error.message}`);
-            return [];
-        });
+                console.log(`[MalluMV] Found ${results.length} search results`);
+                if (results.length > 0) return results;
+                return runQuery(idx + 1);
+            })
+            .catch(error => {
+                console.log(`[MalluMV] Search failed: ${error.message}`);
+                return runQuery(idx + 1);
+            });
+    }
+
+    return runQuery(0);
 }
 
 // Extract download links from movie page
@@ -823,60 +758,73 @@ function extractDownloadLinks(pageUrl) {
         .then(response => response.body)
         .then(html => {
             const downloadLinks = [];
+            const seenUrls = new Set();
 
-            // Look for confirm page links with full titles
-            // Pattern matches: [» Title with details](confirm/url)
-            const confirmRegex = /\[»\s*([^\]]+)\]\((\/confirm\/\d+\/\d+\/[^)]+\.xhtml)\)/g;
-            let match;
-
-            while ((match = confirmRegex.exec(html)) !== null) {
-                const confirmUrl = new URL(match[2], BASE_URL).href;
-                const fullTitle = match[1].trim()
+            function cleanText(raw) {
+                return (raw || '')
+                    .replace(/<[^>]+>/g, ' ')
                     .replace(/&raquo;/g, '»')
                     .replace(/&amp;/g, '&')
                     .replace(/&lt;/g, '<')
                     .replace(/&gt;/g, '>')
                     .replace(/&quot;/g, '"')
-                    .replace(/&#39;/g, "'");
+                    .replace(/&#39;/g, "'")
+                    .replace(/\s+/g, ' ')
+                    .trim();
+            }
 
-                // Extract quality and size from full title
-                const quality = extractQuality(fullTitle);
-                const size = extractSize(fullTitle);
-
+            // 1. Direct /internal/ links (current mallumv.study movie page layout)
+            const internalRegex = /<a[^>]*href=["'](\/?internal\/\d+\/\d+\/[^"']+\.xhtml)["'][^>]*>([\s\S]*?)<\/a>/gi;
+            let match;
+            while ((match = internalRegex.exec(html)) !== null) {
+                const relPath = match[1].startsWith('/') ? match[1] : '/' + match[1];
+                const internalUrl = new URL(relPath, BASE_URL).href;
+                if (seenUrls.has(internalUrl)) continue;
+                seenUrls.add(internalUrl);
+                const fullTitle = cleanText(match[2]);
                 downloadLinks.push({
-                    url: confirmUrl,
+                    url: internalUrl,
+                    isInternal: true,
                     text: fullTitle,
-                    quality: quality,
-                    size: size,
+                    quality: extractQuality(fullTitle),
+                    size: extractSize(fullTitle),
                     fullTitle: fullTitle
                 });
             }
 
-            // Fallback: if no matches found with the new pattern, try the old pattern
+            // 2. Confirm links (legacy layout)
+            const confirmRegex = /\[»\s*([^\]]+)\]\((\/?confirm\/\d+\/\d+\/[^)]+\.xhtml)\)/g;
+            while ((match = confirmRegex.exec(html)) !== null) {
+                const relPath = match[2].startsWith('/') ? match[2] : '/' + match[2];
+                const confirmUrl = new URL(relPath, BASE_URL).href;
+                if (seenUrls.has(confirmUrl)) continue;
+                seenUrls.add(confirmUrl);
+                const fullTitle = cleanText(match[1]);
+                downloadLinks.push({
+                    url: confirmUrl,
+                    isInternal: false,
+                    text: fullTitle,
+                    quality: extractQuality(fullTitle),
+                    size: extractSize(fullTitle),
+                    fullTitle: fullTitle
+                });
+            }
+
             if (downloadLinks.length === 0) {
-                const fallbackRegex = /<a class="touh" href="(\/confirm\/\d+\/\d+\/[^"]+\.xhtml)">([^<]+)<\/a>/g;
-                let fallbackMatch;
-
-                while ((fallbackMatch = fallbackRegex.exec(html)) !== null) {
-                    const confirmUrl = new URL(fallbackMatch[1], BASE_URL).href;
-                    const linkText = fallbackMatch[2].trim()
-                        .replace(/&raquo;/g, '»')
-                        .replace(/&amp;/g, '&')
-                        .replace(/&lt;/g, '<')
-                        .replace(/&gt;/g, '>')
-                        .replace(/&quot;/g, '"')
-                        .replace(/&#39;/g, "'");
-
-                    // Extract quality and size from link text
-                    const quality = extractQuality(linkText);
-                    const size = extractSize(linkText);
-
+                const fallbackRegex = /<a[^>]*href=["'](\/?confirm\/\d+\/\d+\/[^"']+\.xhtml)["'][^>]*>([\s\S]*?)<\/a>/gi;
+                while ((match = fallbackRegex.exec(html)) !== null) {
+                    const relPath = match[1].startsWith('/') ? match[1] : '/' + match[1];
+                    const confirmUrl = new URL(relPath, BASE_URL).href;
+                    if (seenUrls.has(confirmUrl)) continue;
+                    seenUrls.add(confirmUrl);
+                    const fullTitle = cleanText(match[2]);
                     downloadLinks.push({
                         url: confirmUrl,
-                        text: linkText,
-                        quality: quality,
-                        size: size,
-                        fullTitle: linkText
+                        isInternal: false,
+                        text: fullTitle,
+                        quality: extractQuality(fullTitle),
+                        size: extractSize(fullTitle),
+                        fullTitle: fullTitle
                     });
                 }
             }
@@ -922,26 +870,34 @@ function processInternalLink(internalPageUrl, quality, size, fullTitle) {
     return makeHTTPRequest(internalPageUrl)
         .then(response => response.body)
         .then(html => {
+            // Also collect direct Pixeldrain link as fallback/additional fast mirror
+            const pdMatch = html.match(/href=["'](https?:\/\/[^"']*pixeldra(?:in)?\.[^"']+\/(?:u|file)\/([a-zA-Z0-9]+))["']/i);
+            const pdStream = pdMatch ? [{
+                name: `MalluMV - Pixeldrain${quality ? ' - ' + quality : ''}`,
+                title: fullTitle || `${quality || 'Unknown'} Quality`,
+                url: `https://pixeldrain.net/api/file/${pdMatch[2]}?download`,
+                quality: quality || 'Unknown',
+                size: size || 'Unknown',
+                headers: WORKING_HEADERS,
+                provider: 'mallumv'
+            }] : [];
+
             // Check for HubCloud links FIRST
-            const hubCloudMatch = html.match(/<a href=["'](https:\/\/[^"']*hubcloud\.[^"']*)["']/);
+            const hubCloudMatch = html.match(/href=["'](https?:\/\/[^"']*hubcloud\.[^"']+)["']/i);
             if (hubCloudMatch) {
                 const hubCloudUrl = hubCloudMatch[1];
                 console.log(`[MalluMV] Found HubCloud URL, extracting streams...`);
 
-                // Use DVDPlay's HubCloud extractor
                 return extractHubCloudLinks(hubCloudUrl, 'MalluMV')
                     .then(streams => {
-                        // Update stream names and metadata
-                        return streams.map(stream => {
+                        const mapped = streams.map(stream => {
                             const finalQuality = quality || stream.quality;
                             let newName = stream.name.replace('DVDPlay', 'MalluMV');
 
-                            // If quality is improved/available and name has 'Unknown', update it
                             if (finalQuality && finalQuality !== 'Unknown') {
                                 if (newName.includes(' - Unknown')) {
                                     newName = newName.replace(' - Unknown', ' - ' + finalQuality);
-                                    // Add 'p' if missing
-                                    if (!newName.endsWith('p') && /^\d+$/.test(finalQuality)) {
+                                    if (!newName.endsWith('p') && /^\d+$/.test(finalQuality) && !/4k/i.test(finalQuality)) {
                                         newName += 'p';
                                     }
                                 }
@@ -954,16 +910,15 @@ function processInternalLink(internalPageUrl, quality, size, fullTitle) {
                                 quality: finalQuality
                             };
                         });
+                        return mapped.length > 0 ? mapped.concat(pdStream) : pdStream;
                     });
             }
 
-            // Fall back to direct download patterns
+            if (pdStream.length > 0) return pdStream;
+
+            // Fall back to other direct download patterns
             const downloadPatterns = [
-                // OneDrive/SharePoint pattern
                 /<a href=["'](https:\/\/[^"']*sharepoint\.com[^"']*download\.aspx[^"']*)["']/,
-                // Pixeldrain pattern
-                /<a href=["'](https:\/\/[^"']*pixeldrain\.[^"']*)["']/,
-                // Generic download link
                 /<a href=["'](https:\/\/[^"']*)["'][^>]*>Download/
             ];
 
@@ -1089,9 +1044,9 @@ function getStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = 
             }
 
             // Find best match
-            const selectedResult = findBestMatch(searchResults, tmdb.title);
+            const selectedResult = findBestMatch(searchResults, tmdb.title, tmdb.year);
             if (!selectedResult) {
-                console.log(`[MalluMV] No suitable match found for "${tmdb.title}"`);
+                console.log(`[MalluMV] No suitable match found for "${tmdb.title}" (${tmdb.year})`);
                 return [];
             }
             console.log(`[MalluMV] Selected result: "${selectedResult.title}"`);
@@ -1103,9 +1058,12 @@ function getStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = 
                     return [];
                 }
 
-                // Process each download link: confirm → internal → final
+                // Process each download link: (optional confirm) -> internal -> final
                 const streamPromises = downloadLinks.map(downloadLink => {
-                    return processConfirmLink(downloadLink.url)
+                    const internalPromise = downloadLink.isInternal
+                        ? Promise.resolve(downloadLink.url)
+                        : processConfirmLink(downloadLink.url);
+                    return internalPromise
                         .then(internalUrl => {
                             if (!internalUrl) return [];
                             return processInternalLink(internalUrl, downloadLink.quality, downloadLink.size, downloadLink.fullTitle);
@@ -1317,13 +1275,14 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
 
-    var headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (headRes.retryGet) {
-      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-      return getRes.ok;
+    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+      var headRes = await probe("HEAD", reqHeaders);
+      if (headRes.ok) return true;
+      if (!headRes.retryGet) return false;
     }
-    return false;
+    var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+    return getRes.ok;
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {

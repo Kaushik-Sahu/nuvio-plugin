@@ -31,12 +31,22 @@ const Qualities = {
     P2160: 2160
 };
 
+function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    return Promise.race([fetch(url, options), timeoutPromise]).then(
+        (res) => { clearTimeout(timerId); return res; },
+        (err) => { clearTimeout(timerId); throw err; }
+    );
+}
+
 // Helper function to make HTTP requests
 function makeRequest(url, options = {}) {
     const requestOptions = {
-        timeout: TIMEOUT,
         headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.5',
             'Connection': 'keep-alive',
@@ -45,7 +55,7 @@ function makeRequest(url, options = {}) {
         ...options
     };
 
-    return fetch(url, requestOptions).then(function (response) {
+    return fetchWithTimeout(url, requestOptions, options.timeout || 12000).then(function (response) {
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}: ${response.statusText}`);
         }
@@ -130,46 +140,49 @@ function decode(input) {
 function resolveFinalUrl(startUrl) {
     const maxRedirects = 5;
     const referer = 'https://a.111477.xyz/';
-    const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36';
+    const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const visited = new Set();
 
     function attemptResolve(url, count, retryCount = 0) {
-        if (count >= maxRedirects) {
-            return Promise.resolve(url.includes('111477.xyz') ? null : url);
+        if (!url || count >= maxRedirects || visited.has(url)) {
+            return Promise.resolve(url && !url.includes('111477.xyz') ? url : null);
         }
+        visited.add(url);
 
-        return fetch(url, {
+        return fetchWithTimeout(url, {
             method: 'HEAD',
             redirect: 'manual',
             headers: {
                 'User-Agent': userAgent,
                 'Referer': referer
             }
-        }).then(function (response) {
-            // Handle rate limiting
-            if (response.status === 429 && retryCount < 3) {
-                const waitTime = (retryCount + 1) * 3000;
-                return new Promise(resolve => setTimeout(resolve, waitTime))
+        }, 8000).then(function (response) {
+            if (response.status === 403) {
+                return { url: null, blocked: true };
+            }
+
+            if (response.status === 429 && retryCount < 1) {
+                return new Promise(resolve => setTimeout(resolve, 1500))
                     .then(() => attemptResolve(url, count, retryCount + 1));
             }
 
             if (response.status >= 300 && response.status < 400) {
                 const location = response.headers.get('location');
                 if (location) {
-                    const nextUrl = location.startsWith('http') 
-                        ? location 
+                    const nextUrl = location.startsWith('http')
+                        ? location
                         : new URL(location, url).href;
                     return attemptResolve(nextUrl, count + 1);
                 }
             }
-            
-            // If we are at a 200 OK but still on the redirector domain, it's a failure
-            if (url.includes('111477.xyz')) {
-                return null;
+
+            if (url.includes('111477.xyz') || response.status >= 400) {
+                return { url: null, blocked: false };
             }
 
-            return url;
-        }).catch(function (error) {
-            return null;
+            return { url: url, blocked: false };
+        }).catch(function () {
+            return { url: null, blocked: false };
         });
     }
 
@@ -330,16 +343,14 @@ function invokeDahmerMovies(title, year, season = null, episode = null) {
         // Function to sleep/delay
         const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-        // Process results sequentially to avoid 429 rate limiting
+        // Process results sequentially without hanging on blocked redirectors
         const results = [];
-        const maxLinks = 10; // Increased to 10 links
+        const maxLinks = 6;
         const pathsToProcess = filteredPaths.slice(0, maxLinks);
-        
+
         async function processPaths() {
             for (const path of pathsToProcess) {
-                const quality = getIndexQuality(path.text);
                 const qualityWithCodecs = getQualityWithCodecs(path.text);
-                const tags = getIndexQualityTags(path.text);
 
                 // Construct proper URL
                 let fullUrl;
@@ -361,12 +372,16 @@ function invokeDahmerMovies(title, year, season = null, episode = null) {
                 }
 
                 try {
-                    const finalUrl = await resolveFinalUrl(fullUrl);
-                    if (finalUrl) {
+                    const res = await resolveFinalUrl(fullUrl);
+                    if (res && res.blocked) {
+                        console.log('[DahmerMovies] Redirector returned HTTP 403 (Cloudflare gate) - aborting remaining hops');
+                        break;
+                    }
+                    if (res && res.url) {
                         results.push({
                             name: "DahmerMovies",
                             title: path.text,
-                            url: finalUrl,
+                            url: res.url,
                             quality: qualityWithCodecs,
                             size: formatFileSize(path.size),
                             type: "direct",
@@ -378,9 +393,8 @@ function invokeDahmerMovies(title, year, season = null, episode = null) {
                             filename: path.text
                         });
                     }
-                    
-                    // 1.5 second delay to balance speed and safety
-                    await sleep(1500);
+
+                    await sleep(300);
                 } catch (e) {
                     console.log(`[DahmerMovies] Failed to resolve ${fullUrl}`);
                 }
@@ -602,13 +616,14 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
 
-    var headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (headRes.retryGet) {
-      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-      return getRes.ok;
+    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+      var headRes = await probe("HEAD", reqHeaders);
+      if (headRes.ok) return true;
+      if (!headRes.retryGet) return false;
     }
-    return false;
+    var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+    return getRes.ok;
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {

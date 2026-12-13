@@ -560,13 +560,14 @@ module.exports = { getStreams, onSettings };
       }
     }
 
-    var headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (headRes.retryGet) {
-      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-      return getRes.ok;
+    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+      var headRes = await probe("HEAD", reqHeaders);
+      if (headRes.ok) return true;
+      if (!headRes.retryGet) return false;
     }
-    return false;
+    var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+    return getRes.ok;
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {

@@ -77,19 +77,28 @@ function calculateSimilarity(str1, str2) {
     return (maxLen - matrix[len1][len2]) / maxLen;
 }
 
+function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    return Promise.race([fetch(url, options), timeoutPromise]).then(
+        (res) => { clearTimeout(timerId); return res; },
+        (err) => { clearTimeout(timerId); throw err; }
+    );
+}
+
 function makeRequest(url, options = {}) {
     return new Promise((resolve, reject) => {
-        const urlObj = new URL(url);
         const fetchOptions = {
             method: options.method || 'GET',
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 ...options.headers
-            },
-            timeout: 30000
+            }
         };
 
-        fetch(url, fetchOptions)
+        fetchWithTimeout(url, fetchOptions, options.timeout || 12000)
             .then(response => {
                 if (options.allowRedirects === false && (response.status === 301 || response.status === 302 || response.status === 303 || response.status === 307 || response.status === 308)) {
                     resolve({ statusCode: response.status, headers: Object.fromEntries(response.headers) });
@@ -165,7 +174,13 @@ function cleanTitle(title) {
 function getFilenameFromUrl(url) {
     return new Promise((resolve) => {
         try {
-            fetch(url, { method: 'HEAD', timeout: 10000 })
+            if (/X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url)) {
+                const urlObj = new URL(url);
+                const lastPart = (urlObj.pathname.split('/').pop() || '').replace(/\.[^.]+$/, '');
+                resolve(decodeFilename(lastPart) || null);
+                return;
+            }
+            fetchWithTimeout(url, { method: 'HEAD' }, 5000)
                 .then(response => {
                     const contentDisposition = response.headers.get('content-disposition');
                     let filename = null;
@@ -217,28 +232,29 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
             if (url.indexOf('hubcloud.php') !== -1) {
                 href = url;
             } else {
-                // Check for token-based HubCloud URLs (newer format)
-                var tokenMatch = url.match(/\/video\/([^\/\?]+)(\?token=([^&\s]+))?/);
-                if (tokenMatch) {
-                    var videoId = tokenMatch[1];
-                    var token = tokenMatch[3];
-                    if (token) {
-                        // Use the token-based URL format
-                        href = origin + '/video/' + videoId + '?token=' + token;
-                    } else {
-                        // Try to find token in the page
-                        var tokenFromPage = $.html().match(/token=([^"'\s&]+)/);
-                        if (tokenFromPage) {
-                            href = origin + '/video/' + videoId + '?token=' + tokenFromPage[1];
-                        } else {
-                            href = url; // Use original URL as fallback
-                        }
-                    }
-                } else {
-                    // Traditional approach for older HubCloud formats
-                    var rawHref = $('#download').attr('href') || $('a[href*="hubcloud.php"]').attr('href') || $('.download-btn').attr('href') || $('a[href*="download"]').attr('href');
-                    if (!rawHref) throw new Error('Download element not found');
+                var rawHref = $('#download').attr('href') || $('a[href*="hubcloud.php"]').attr('href') || $('.download-btn').attr('href');
+                if (!rawHref) {
+                    var scriptUrlMatch = $.html().match(/var\s+url\s*=\s*['"]([^'"]*)['"]/);
+                    if (scriptUrlMatch && scriptUrlMatch[1]) rawHref = scriptUrlMatch[1];
+                }
+                if (rawHref) {
                     href = toAbsolute(rawHref, origin);
+                } else {
+                    var tokenMatch = url.match(/\/video\/([^\/\?]+)(\?token=([^&\s]+))?/);
+                    if (tokenMatch) {
+                        var videoId = tokenMatch[1];
+                        var token = tokenMatch[3];
+                        if (token) {
+                            href = origin + '/video/' + videoId + '?token=' + token;
+                        } else {
+                            var tokenFromPage = $.html().match(/token=([^"'\s&]+)/);
+                            href = tokenFromPage ? (origin + '/video/' + videoId + '?token=' + tokenFromPage[1]) : url;
+                        }
+                    } else {
+                        var fallbackHref = $('a[href*="download"]').attr('href');
+                        if (!fallbackHref) throw new Error('Download element not found');
+                        href = toAbsolute(fallbackHref, origin);
+                    }
                 }
             }
 
@@ -250,128 +266,97 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
             const $$ = response.secondResponse.$; // Use $$ for the second cheerio instance like 4KHDHub
             const href = response.href;
 
-            // Helper function to resolve intermediate HubCloud URLs (.fans/?id= and .workers.dev/?id=)
-            function resolveHubCloudUrl(url) {
+            // Helper function to resolve intermediate HubCloud URLs (.fans/?id=, .workers.dev/?id=, gpdl.hubcloud, ?link=)
+            function resolveHubCloudUrl(url, visited = new Set(), depth = 0) {
+                if (!url || depth >= 6 || visited.has(url)) {
+                    return Promise.resolve(url);
+                }
+                visited.add(url);
                 console.log(`[DVDPlay] Resolving HubCloud URL: ${url.substring(0, 50)}...`);
 
-                // If it's already an R2 Cloudflare URL, it's already resolved
-                if (url.includes('r2.cloudflarestorage.com')) {
-                    console.log(`[DVDPlay] URL already resolved (R2): ${url.substring(0, 50)}...`);
-                    return Promise.resolve(url);
-                }
-
-                // Extract the actual download URL from 360news4u.net/dl.php?link= URLs FIRST
-                if (url.includes('360news4u.net/dl.php?link=')) {
-                    console.log(`[DVDPlay] 🔍 Processing 360news4u.net URL: ${url.substring(0, 100)}...`);
-                    const linkMatch = url.match(/360news4u\.net\/dl\.php\?link=([^&\s]+)/);
-                    console.log(`[DVDPlay] 🔍 Regex match result:`, linkMatch);
-
-                    if (linkMatch && linkMatch[1]) {
-                        const actualUrl = decodeURIComponent(linkMatch[1]);
-                        console.log(`[DVDPlay] ✅ Extracted Google Drive URL from 360news4u.net: ${actualUrl.substring(0, 80)}...`);
-                        return Promise.resolve(actualUrl);
-                    } else {
-                        console.log(`[DVDPlay] ❌ Failed to extract URL from 360news4u.net link`);
-                        console.log(`[DVDPlay] ❌ Full URL for debugging: ${url}`);
+                if (url.includes('link=')) {
+                    const raw = url.substring(url.indexOf('link=') + 5).split('&')[0];
+                    if (raw) {
+                        try {
+                            return Promise.resolve(decodeURIComponent(raw));
+                        } catch (e) {
+                            return Promise.resolve(raw);
+                        }
                     }
                 }
 
-                // Extract the actual download URL from gamerxyt.com/dl.php?link= URLs
-                if (url.includes('gamerxyt.com/dl.php?link=')) {
-                    console.log(`[DVDPlay] 🔍 Processing gamerxyt.com URL: ${url.substring(0, 100)}...`);
-                    const linkMatch = url.match(/gamerxyt\.com\/dl\.php\?link=([^&\s]+)/);
-                    console.log(`[DVDPlay] 🔍 Regex match result:`, linkMatch);
-
-                    if (linkMatch && linkMatch[1]) {
-                        const actualUrl = decodeURIComponent(linkMatch[1]);
-                        console.log(`[DVDPlay] ✅ Extracted Google Drive URL from gamerxyt.com: ${actualUrl.substring(0, 80)}...`);
-                        return Promise.resolve(actualUrl);
-                    } else {
-                        console.log(`[DVDPlay] ❌ Failed to extract URL from gamerxyt.com link`);
-                        console.log(`[DVDPlay] ❌ Full URL for debugging: ${url}`);
-                    }
-                }
-
-                // If it's a direct Google Drive download URL, it might be final
-                if (url.includes('video-downloads.googleusercontent.com')) {
-                    console.log(`[DVDPlay] Google Drive download URL found: ${url.substring(0, 50)}...`);
+                if (url.includes('r2.cloudflarestorage.com') || url.includes('r2.dev') || url.includes('video-downloads.googleusercontent.com')) {
                     return Promise.resolve(url);
                 }
 
-                return fetch(url, {
+                return fetchWithTimeout(url, {
                     method: 'GET',
                     headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                        'Referer': href,
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
                     },
-                    redirect: 'manual' // Don't follow redirects automatically
-                }).then(response => {
+                    redirect: 'manual'
+                }, 10000).then(response => {
                     if (response.status >= 300 && response.status < 400) {
-                        // Follow redirect manually
                         const location = response.headers.get('location');
                         if (location) {
-                            console.log(`[DVDPlay] Following redirect to: ${location.substring(0, 50)}...`);
-                            // Recursively resolve the redirect URL
-                            return resolveHubCloudUrl(location);
+                            const nextUrl = toAbsolute(location, url);
+                            return resolveHubCloudUrl(nextUrl, visited, depth + 1);
                         }
                     }
 
-                    // If no redirect, check if this is already a direct file URL
                     if (response.status === 200 && response.headers.get('content-type')?.includes('video/')) {
-                        console.log(`[DVDPlay] Direct file URL found: ${url.substring(0, 50)}...`);
                         return url;
                     }
 
-                    // Check if it's a direct S3/R2 URL in the response
                     if (response.status === 200) {
-                        console.log(`[DVDPlay] Checking for direct URL in response...`);
                         return response.text().then(text => {
-                            // Look for direct download URLs in the response
                             const directUrlMatch = text.match(/(https?:\/\/[^"'\s]+\.r2\.cloudflarestorage\.com[^"'\s]*)/);
-                            if (directUrlMatch) {
-                                console.log(`[DVDPlay] Found direct URL in response: ${directUrlMatch[1].substring(0, 50)}...`);
-                                return directUrlMatch[1];
-                            }
+                            if (directUrlMatch) return directUrlMatch[1];
 
-                            // Look for other direct download patterns
                             const otherDirectMatch = text.match(/(https?:\/\/[^"'\s]+\/[^"'\s]*\.(mkv|mp4|avi|m4v)[^"'\s]*)/i);
-                            if (otherDirectMatch) {
-                                console.log(`[DVDPlay] Found direct file URL: ${otherDirectMatch[1].substring(0, 50)}...`);
-                                return otherDirectMatch[1];
-                            }
+                            if (otherDirectMatch) return otherDirectMatch[1];
 
-                            // Return original URL if we can't find a direct URL
-                            console.log(`[DVDPlay] No direct URL found, returning original`);
                             return url;
                         });
                     }
 
-                    // Return original URL if we can't resolve it
-                    console.log(`[DVDPlay] Could not resolve URL, returning original`);
                     return url;
-                }).catch(error => {
-                    console.log(`[DVDPlay] Error resolving URL: ${error.message}`);
-                    return url;
-                });
+                }).catch(() => url);
             }
 
             function buildTask(buttonText, buttonLink, headerDetails, size, quality) {
                 const qualityLabel = quality ? (' - ' + quality + 'p') : ' - Unknown';
 
-                // Pixeldrain normalization (from 4KHDHub)
-                const pd = buttonLink.match(/pixeldrain\.(?:net|dev)\/u\/([a-zA-Z0-9]+)/);
-                if (pd && pd[1]) buttonLink = 'https://pixeldrain.net/api/file/' + pd[1];
+                if (buttonLink.includes('hbplay.pages.dev') && buttonLink.includes('u=')) {
+                    try {
+                        let uVal = new URL(buttonLink).searchParams.get('u') || '';
+                        uVal = uVal.replace(/-/g, '+').replace(/_/g, '/');
+                        while (uVal.length % 4 !== 0) uVal += '=';
+                        const decodedUrl = base64Decode(uVal).trim();
+                        if (/^https?:\/\//i.test(decodedUrl)) buttonLink = decodedUrl;
+                    } catch (e) {}
+                }
 
-                // Handle intermediate HubCloud URLs (.fans/?id=, .workers.dev/?id=, and Google Drive redirects)
-                if (buttonLink.includes('.fans/?id=') || buttonLink.includes('.workers.dev/?id=') || buttonLink.includes('360news4u.net/dl.php')) {
+                // Pixeldrain normalization (from 4KHDHub)
+                const pd = buttonLink.match(/pixeldra(?:in)?\.(?:net|dev)\/(?:file|u)\/([a-zA-Z0-9]+)/);
+                if (pd && pd[1]) buttonLink = 'https://pixeldrain.net/api/file/' + pd[1] + '?download';
+
+                const needsResolve =
+                    buttonLink.includes('.fans/?id=') ||
+                    buttonLink.includes('.workers.dev/?id=') ||
+                    buttonLink.includes('hubcloud.mov/?id=') ||
+                    buttonLink.includes('dl.php?link=') ||
+                    buttonText.toLowerCase().includes('10gbps');
+
+                if (needsResolve) {
                     return resolveHubCloudUrl(buttonLink)
                         .then(resolvedUrl => {
-                            // If resolution failed and we still have an intermediate URL, try one more time
-                            if (resolvedUrl.includes('.workers.dev/?id=') &&
+                            if (resolvedUrl && resolvedUrl.includes('.workers.dev/?id=') &&
                                 !resolvedUrl.includes('r2.cloudflarestorage.com') &&
                                 !resolvedUrl.includes('video-downloads.googleusercontent.com') &&
-                                !resolvedUrl.includes('360news4u.net/dl.php')) {
-                                console.log(`[DVDPlay] Second attempt to resolve: ${resolvedUrl.substring(0, 50)}...`);
+                                !resolvedUrl.includes('dl.php?link=')) {
                                 return resolveHubCloudUrl(resolvedUrl);
                             }
                             return resolvedUrl;
@@ -511,12 +496,12 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
                         const text = ($btn.text() || '').trim();
                         let link = $btn.attr('href');
 
-                        if (!link) return;
+                        if (!link || /magnet:|t3dl\.php|\/tg\/|t\.me\/|transfer\.it|fuckingfast\.net/i.test(link)) return;
                         link = toAbsolute(link, href);
 
                         // Only consider plausible buttons (from 4KHDHub)
-                        const isPlausible = /(hubcloud|hubdrive|pixeldrain|buzz|10gbps|workers\.dev|r2\.dev|download|api\/file)/i.test(link) ||
-                            text.toLowerCase().includes('download');
+                        const isPlausible = /(hubcloud|hubdrive|pixeldra|buzz|10gbps|workers\.dev|r2\.dev|r2\.cloudflarestorage|hbplay\.pages\.dev|download|api\/file)/i.test(link) ||
+                            text.toLowerCase().includes('download') || text.toLowerCase().includes('fsl') || text.toLowerCase().includes('10gbps');
 
                         if (!isPlausible) return;
 
@@ -527,11 +512,11 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
 
             // Fallback: whole page buttons (from 4KHDHub)
             if (tasks.length === 0) {
-                let buttons = $$.root().find('div.card-body h2 a.btn');
+                let buttons = $$('div.card-body h2 a.btn');
                 if (buttons.length === 0) {
                     const altSelectors = ['a.btn', '.btn', 'a[href]'];
                     for (const selector of altSelectors) {
-                        buttons = $$.root().find(selector);
+                        buttons = $$(selector);
                         if (buttons.length > 0) break;
                     }
                 }
@@ -546,8 +531,11 @@ function extractHubCloudLinks(url, referer = 'HubCloud') {
                     const text = ($btn.text() || '').trim();
                     let link = $btn.attr('href');
 
-                    if (!link) return;
+                    if (!link || /magnet:|t3dl\.php|\/tg\/|t\.me\/|transfer\.it|fuckingfast\.net/i.test(link)) return;
                     link = toAbsolute(link, href);
+                    const isPlausible = /(hubcloud|hubdrive|pixeldra|buzz|10gbps|workers\.dev|r2\.dev|r2\.cloudflarestorage|hbplay\.pages\.dev|api\/file)/i.test(link) ||
+                        /download|fsl|10gbps/i.test(text);
+                    if (!isPlausible) return;
 
                     tasks.push(buildTask(text, link, headerDetails, size, quality));
                 });
@@ -605,14 +593,14 @@ function makeHTTPRequest(url, options = {}) {
         'Sec-Fetch-Site': 'none'
     };
 
-    return fetch(url, {
+    return fetchWithTimeout(url, {
         ...options,
         headers: {
             ...defaultHeaders,
             ...options.headers
         },
         redirect: 'follow'
-    }).then(response => {
+    }, options.timeout || 12000).then(response => {
         // Handle different status codes more gracefully
         if (response.status === 500) {
             console.log(`[DVDPlay] Server error (500) for ${url}, this might be temporary`);
@@ -630,43 +618,81 @@ function makeHTTPRequest(url, options = {}) {
     });
 }
 
+function parseDVDPlaySearchHtml(html, fallbackTitle) {
+    const results = [];
+    const seen = new Set();
+
+    // New dvdplay.cv markup: <a class="movie-result" href="/page-.../"><span>Title <span class="movie-meta">2021 · Hindi</span></span></a>
+    const newRegex = /<a[^>]*class=["'][^"']*movie-result[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = newRegex.exec(html)) !== null) {
+        const href = m[1];
+        if (seen.has(href)) continue;
+        seen.add(href);
+        const inner = m[2];
+        const metaMatch = inner.match(/<span[^>]*class=["'][^"']*movie-meta[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
+        const metaText = metaMatch ? metaMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+        const yearMatch = metaText.match(/\b(19\d{2}|20\d{2})\b/);
+        const titleRaw = (metaMatch ? inner.slice(0, metaMatch.index) : inner).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        results.push({
+            title: titleRaw || fallbackTitle,
+            year: yearMatch ? parseInt(yearMatch[1], 10) : null,
+            url: new URL(href, BASE_URL).href
+        });
+    }
+
+    // Legacy markup fallback: <a href="/page-..."><p class="home">...</p></a>
+    if (results.length === 0) {
+        const legacyRegex = /<a[^>]*href=["']([^"']*\/page-[^"']+|[^"']+)["'][^>]*>\s*<p class="home">([\s\S]*?)<\/p>/gi;
+        while ((m = legacyRegex.exec(html)) !== null) {
+            const href = m[1];
+            if (seen.has(href)) continue;
+            seen.add(href);
+            const titleText = m[2].replace(/<[^>]+>/g, ' ').replace(/»/g, '').replace(/\s+/g, ' ').trim();
+            const yearMatch = titleText.match(/\b(19\d{2}|20\d{2})\b/);
+            results.push({
+                title: titleText || fallbackTitle,
+                year: yearMatch ? parseInt(yearMatch[1], 10) : null,
+                url: new URL(href, BASE_URL).href
+            });
+        }
+    }
+
+    return results;
+}
+
 // Search for content on DVDPlay with fallback strategies
 function searchContent(title, year, mediaType) {
-    const searchQuery = title.trim(); // Remove year from search
-    // DVDPlay expects spaces to be encoded as + signs, not %20
-    const encodedQuery = searchQuery.replace(/\s+/g, '+');
-    const searchUrl = `${BASE_URL}/search.php?q=${encodedQuery}`;
+    const cleanQuery = title.replace(/[:\-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const candidates = [title.trim()];
+    if (cleanQuery && cleanQuery.toLowerCase() !== title.trim().toLowerCase()) {
+        candidates.push(cleanQuery);
+    }
 
-    console.log(`[DVDPlay] Searching for: "${searchQuery}" at ${searchUrl}`);
+    function tryQuery(idx) {
+        if (idx >= candidates.length) {
+            return searchFromMainPage(title, year).catch(() => []);
+        }
+        const searchQuery = candidates[idx];
+        const encodedQuery = searchQuery.replace(/\s+/g, '+');
+        const searchUrl = `${BASE_URL}/search.php?q=${encodedQuery}`;
+        console.log(`[DVDPlay] Searching for: "${searchQuery}" at ${searchUrl}`);
 
-    return makeHTTPRequest(searchUrl)
-        .then(response => response.text())
-        .then(html => {
-            const moviePageRegex = /<a href="([^"]+)"[^>]*>\s*<p class="home">/g;
-            const results = [];
-            let match;
-
-            while ((match = moviePageRegex.exec(html)) !== null) {
-                const movieUrl = new URL(match[1], BASE_URL).href;
-                results.push({
-                    title: title, // We'll extract the actual title later
-                    url: movieUrl
-                });
-            }
-
-            console.log(`[DVDPlay] Found ${results.length} search results`);
-            return results;
-        })
-        .catch(error => {
-            console.log(`[DVDPlay] Search failed: ${error.message}`);
-
-            // Fallback strategy: try browsing recent updates on main page
-            console.log(`[DVDPlay] Attempting fallback: browsing recent updates`);
-            return searchFromMainPage(title, year).catch(fallbackError => {
-                console.error(`[DVDPlay] Fallback search also failed: ${fallbackError.message}`);
-                return [];
+        return makeHTTPRequest(searchUrl)
+            .then(response => response.text())
+            .then(html => {
+                const results = parseDVDPlaySearchHtml(html, searchQuery);
+                console.log(`[DVDPlay] Found ${results.length} search results`);
+                if (results.length > 0) return results;
+                return tryQuery(idx + 1);
+            })
+            .catch(error => {
+                console.log(`[DVDPlay] Search failed: ${error.message}`);
+                return tryQuery(idx + 1);
             });
-        });
+    }
+
+    return tryQuery(0);
 }
 
 // Fallback search strategy: look through recent updates on main page
@@ -676,26 +702,26 @@ function searchFromMainPage(title, year) {
     return makeHTTPRequest(BASE_URL)
         .then(response => response.text())
         .then(html => {
-            // Look for movie links in the main page
-            const movieLinkRegex = /<a href="(\/page-\d+-[^"]+)"[^>]*>([^<]+)</g;
+            const parsed = parseDVDPlaySearchHtml(html, title);
+            if (parsed.length > 0) return parsed;
+            const movieLinkRegex = /<a[^>]*href=["'](\/page-\d+-[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
             const results = [];
             let match;
-
             const titleLower = title.toLowerCase();
 
             while ((match = movieLinkRegex.exec(html)) !== null) {
                 const pageUrl = new URL(match[1], BASE_URL).href;
-                const pageTitle = match[2].trim();
+                const pageTitle = match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                const yearMatch = pageTitle.match(/\b(19\d{2}|20\d{2})\b/);
 
-                // Simple matching - check if title words appear in the page title
                 if (titleLower.split(' ').some(word =>
                     word.length > 2 && pageTitle.toLowerCase().includes(word)
                 )) {
                     results.push({
                         title: pageTitle,
+                        year: yearMatch ? parseInt(yearMatch[1], 10) : null,
                         url: pageUrl
                     });
-                    console.log(`[DVDPlay] Found potential match: "${pageTitle}" at ${pageUrl}`);
                 }
             }
 
@@ -712,15 +738,16 @@ function extractDownloadLinks(pageUrl) {
         .then(response => response.text())
         .then(html => {
             const downloadPageLinks = [];
-            const htmlChunks = html.split('<div align="center">');
+            const seen = new Set();
 
-            for (const chunk of htmlChunks) {
-                if (chunk.includes('<a class="touch"')) {
-                    const hrefMatch = chunk.match(/href="(\/download\/file\/[^"]+)"/);
-                    if (hrefMatch) {
-                        const fullLink = new URL(hrefMatch[1], BASE_URL).href;
-                        downloadPageLinks.push(fullLink);
-                    }
+            // Primary: match any /download/file/... anchor (supports ng-download and legacy touch classes)
+            const linkRegex = /href=["'](\/download\/file\/[^"']+)["']/gi;
+            let match;
+            while ((match = linkRegex.exec(html)) !== null) {
+                const fullLink = new URL(match[1], BASE_URL).href;
+                if (!seen.has(fullLink)) {
+                    seen.add(fullLink);
+                    downloadPageLinks.push(fullLink);
                 }
             }
 
@@ -736,27 +763,32 @@ function processDownloadLink(downloadPageUrl) {
     return makeHTTPRequest(downloadPageUrl)
         .then(response => response.text())
         .then(downloadPageHtml => {
-            const hubCloudUrls = [];
-
-            // Only look for HubCloud links
-            const hubCloudRegex = /<a href="(https?:\/\/hubcloud\.[^"]+)"/g;
+            const extractPromises = [];
+            const hubCloudRegex = /href=["'](https?:\/\/[^"']*hubcloud\.[^"']+)["']/gi;
             let hubCloudMatch;
-
+            const seenHc = new Set();
             while ((hubCloudMatch = hubCloudRegex.exec(downloadPageHtml)) !== null) {
-                hubCloudUrls.push(hubCloudMatch[1]);
+                if (!seenHc.has(hubCloudMatch[1])) {
+                    seenHc.add(hubCloudMatch[1]);
+                    extractPromises.push(extractHubCloudLinks(hubCloudMatch[1]).catch(() => []));
+                }
             }
 
-            console.log(`[DVDPlay] Found ${hubCloudUrls.length} HubCloud links in page`);
+            const pdRegex = /href=["'](https?:\/\/[^"']*pixeldra(?:in)?\.[^"']+\/(?:u|file)\/([a-zA-Z0-9]+))["']/gi;
+            let pdMatch;
+            while ((pdMatch = pdRegex.exec(downloadPageHtml)) !== null) {
+                extractPromises.push(Promise.resolve([{
+                    name: 'DVDPlay - Pixeldrain',
+                    title: 'Pixeldrain Direct',
+                    url: `https://pixeldrain.net/api/file/${pdMatch[2]}?download`,
+                    quality: 'Unknown',
+                    type: 'direct'
+                }]));
+            }
 
-            // Extract final links from all HubCloud URLs
-            const finalLinkPromises = hubCloudUrls.map(hubCloudUrl => {
-                return extractHubCloudLinks(hubCloudUrl).catch(err => {
-                    console.error(`[DVDPlay] Failed to extract from ${hubCloudUrl}: ${err.message}`);
-                    return [];
-                });
-            });
-
-            return Promise.all(finalLinkPromises).then(allFinalLinks => allFinalLinks.flat());
+            console.log(`[DVDPlay] Found ${extractPromises.length} supported hoster links in page`);
+            if (extractPromises.length === 0) return [];
+            return Promise.all(extractPromises).then(allFinalLinks => allFinalLinks.flat());
         })
         .catch(error => {
             console.error(`[DVDPlay] Error processing download link ${downloadPageUrl}: ${error.message}`);
@@ -765,22 +797,55 @@ function processDownloadLink(downloadPageUrl) {
 }
 
 // Find best match from search results (enhanced from 4KHDHub)
-function findBestMatch(results, query) {
+function findBestMatch(results, query, targetYear = null) {
     if (!results || results.length === 0) return null;
-    if (results.length === 1) return results[0];
+    const normQuery = normalizeTitle(query);
+    const queryWords = normQuery.split(/\s+/).filter(Boolean);
+    const parsedTargetYear = targetYear ? parseInt(targetYear, 10) : null;
 
     var scored = results.map(function (r) {
+        var cleanCandidate = (r.title || '')
+            .replace(/\b(19\d{2}|20\d{2})\b.*$/, '')
+            .replace(/\((?:19|20)\d{2}\)/g, '')
+            .trim();
+        var normCand = normalizeTitle(cleanCandidate || r.title);
+        var candWords = normCand.split(/\s+/).filter(Boolean);
         var score = 0;
-        if (normalizeTitle(r.title) === normalizeTitle(query)) score += 100;
-        var sim = calculateSimilarity(r.title, query); score += sim * 50;
-        if (normalizeTitle(r.title).indexOf(normalizeTitle(query)) !== -1) score += 15; // quick containment bonus
-        var lengthDiff = Math.abs(r.title.length - query.length);
-        score += Math.max(0, 10 - lengthDiff / 5);
-        if (/(19|20)\d{2}/.test(r.title)) score += 5;
-        return { item: r, score: score };
+
+        if (normCand === normQuery) score += 100;
+        var sim = calculateSimilarity(normCand, normQuery);
+        score += sim * 50;
+        if (normCand.indexOf(normQuery) !== -1) score += 20;
+        if (queryWords.length > 0 && queryWords.every(function (w) { return candWords.includes(w); })) {
+            score += 25;
+        }
+        var extraWords = candWords.filter(function (w) { return !queryWords.includes(w); });
+        score -= extraWords.length * 10;
+
+        if (parsedTargetYear && r.year) {
+            var diff = Math.abs(r.year - parsedTargetYear);
+            if (diff === 0) score += 40;
+            else if (diff === 1) score += 15;
+            else score -= 60;
+        } else if (parsedTargetYear) {
+            var ym = (r.title || '').match(/\b(19\d{2}|20\d{2})\b/);
+            if (ym) {
+                var diff2 = Math.abs(parseInt(ym[1], 10) - parsedTargetYear);
+                if (diff2 === 0) score += 40;
+                else if (diff2 === 1) score += 15;
+                else score -= 60;
+            }
+        }
+        return { item: r, score: score, sim: sim };
     });
+
     scored.sort(function (a, b) { return b.score - a.score; });
-    return scored[0].item;
+    const top = scored[0];
+    if (!top || top.score < 20) {
+        console.log(`[DVDPlay] Rejecting weak best match "${top && top.item ? top.item.title : 'none'}" (score=${top ? top.score.toFixed(1) : 0})`);
+        return null;
+    }
+    return top.item;
 }
 
 // Parse quality for sorting
@@ -838,34 +903,39 @@ function getTMDBDetails(tmdbId, mediaType) {
 }
 
 // Validate if a video URL is working (not 404 or broken)
-function validateVideoUrl(url, timeout = 10000) {
-    console.log(`[DVDPlay] Validating URL: ${url.substring(0, 100)}...`);
+async function validateVideoUrl(url, timeout = 5000) {
+    if (!url || !/^https?:\/\//i.test(url)) return false;
+    const reqHeaders = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    };
 
-    var fetchPromise = fetch(url, {
-        method: 'HEAD',
-        headers: {
-            'Range': 'bytes=0-1',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+    async function probe(method, headers) {
+        try {
+            const response = await fetchWithTimeout(url, { method, headers }, timeout);
+            const ctype = (response.headers && response.headers.get && response.headers.get('content-type')) || '';
+            if (response.ok && ctype.toLowerCase().includes('text/html')) {
+                return { ok: false, retryGet: false };
+            }
+            if (response.ok || response.status === 206) {
+                return { ok: true, retryGet: false };
+            }
+            return {
+                ok: false,
+                retryGet: method === 'HEAD' && (response.status === 400 || response.status === 403 || response.status === 405 || response.status === 501)
+            };
+        } catch (e) {
+            return { ok: false, retryGet: false };
         }
-    });
-    var timerId;
-    var timeoutPromise = new Promise(function (_, reject) {
-        timerId = setTimeout(function () { reject(new Error('Validation timeout')); }, timeout);
-    });
-    return Promise.race([fetchPromise, timeoutPromise]).then(response => {
-        clearTimeout(timerId);
-        if (response.ok || response.status === 206) {
-            console.log(`[DVDPlay] ✓ URL validation successful (${response.status})`);
-            return true;
-        } else {
-            console.log(`[DVDPlay] ✗ URL validation failed with status: ${response.status}`);
-            return false;
-        }
-    }).catch(error => {
-        clearTimeout(timerId);
-        console.log(`[DVDPlay] ✗ URL validation failed: ${error.message}`);
-        return false;
-    });
+    }
+
+    const isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+        const headRes = await probe('HEAD', reqHeaders);
+        if (headRes.ok) return true;
+        if (!headRes.retryGet) return false;
+    }
+    const getRes = await probe('GET', { ...reqHeaders, Range: 'bytes=0-1' });
+    return getRes.ok;
 }
 
 // Main function that Nuvio will call (enhanced with better TMDB handling)
@@ -886,7 +956,12 @@ function getStreams(tmdbId, mediaType = 'movie', seasonNum = null, episodeNum = 
             }
 
             // 3. Extract download links from best match
-            const selectedResult = findBestMatch(searchResults, tmdb.title);
+            const selectedResult = findBestMatch(searchResults, tmdb.title, tmdb.year);
+            if (!selectedResult) {
+                console.log(`[DVDPlay] No matching movie result for "${tmdb.title}" (${tmdb.year})`);
+                return [];
+            }
+            console.log(`[DVDPlay] Selected result: "${selectedResult.title}" (${selectedResult.year || 'n/a'}) -> ${selectedResult.url}`);
             return extractDownloadLinks(selectedResult.url).then(downloadLinks => {
                 if (downloadLinks.length === 0) {
                     console.log(`[DVDPlay] No download pages found`);
@@ -1121,13 +1196,14 @@ if (typeof module !== 'undefined' && module.exports) {
       }
     }
 
-    var headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (headRes.retryGet) {
-      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-      return getRes.ok;
+    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+      var headRes = await probe("HEAD", reqHeaders);
+      if (headRes.ok) return true;
+      if (!headRes.retryGet) return false;
     }
-    return false;
+    var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+    return getRes.ok;
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {

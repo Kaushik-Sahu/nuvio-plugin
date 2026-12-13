@@ -60,17 +60,30 @@ function fetchLatestDomain() {
     return domainCache.url;
   });
 }
+function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  return __async(this, null, function* () {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    try {
+      return yield Promise.race([fetch(url, options), timeoutPromise]);
+    } finally {
+      clearTimeout(timerId);
+    }
+  });
+}
 function fetchText(_0) {
   return __async(this, arguments, function* (url, options = {}) {
     const retries = options.retries !== void 0 ? options.retries : 2;
     const delay = options.delay !== void 0 ? options.delay : 1e3;
     for (let i = 0; i <= retries; i++) {
       try {
-        const response = yield fetch(url, {
+        const response = yield fetchWithTimeout(url, {
           headers: __spreadValues({
             "User-Agent": USER_AGENT
           }, options.headers)
-        });
+        }, 12000);
         return yield response.text();
       } catch (err) {
         console.log(`[4KHDHub] Request failed for ${url}: ${err.message}${i < retries ? `, retrying (${i + 1}/${retries})...` : ""}`);
@@ -210,9 +223,15 @@ function fetchPageUrl(name, year, isSeries) {
       return yearMatch;
     }).filter((_, el) => {
       const movieCardTitle = $(el).find(".movie-card-title").text().replace(/\[.*?]/g, "").trim();
-      const distance = levenshteinDistance(movieCardTitle.toLowerCase(), name.toLowerCase());
-      const match = distance < 5;
-      console.log(`[4KHDHub] Checking: "${movieCardTitle}" (Dist: ${distance}) vs "${name}"`);
+      const cardLower = movieCardTitle.toLowerCase();
+      const nameLower = name.toLowerCase().trim();
+      const distance = levenshteinDistance(cardLower, nameLower);
+      const normCard = cardLower.replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+      const normName = nameLower.replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+      const words = normName.split(" ").filter((w) => w.length > 1 && !["the", "and", "of"].includes(w));
+      const containsAllWords = words.length > 0 && words.every((w) => new RegExp(`\\b${w}\\b`, "i").test(normCard));
+      const match = distance < 5 || normCard.includes(normName) || containsAllWords;
+      console.log(`[4KHDHub] Checking: "${movieCardTitle}" (Dist: ${distance}, WordsMatch: ${containsAllWords}) vs "${name}"`);
       return match;
     }).map((_, el) => {
       let href = $(el).attr("href");
@@ -331,7 +350,15 @@ function extractHubCloud(hubCloudUrl, baseMeta) {
     for (const el of anchors) {
       const text = $(el).text().trim();
       const href = $(el).attr("href");
-      if (!href)
+      if (
+        !href ||
+        href.includes("magnet:") ||
+        href.includes("t3dl.php") ||
+        href.includes("/tg/") ||
+        href.includes("t.me/") ||
+        href.includes("transfer.it") ||
+        href.includes("fuckingfast.net")
+      )
         continue;
       if (href.includes("pixeldra")) {
         const pdMatch = href.match(/(?:file|u)\/([A-Za-z0-9]+)/);
@@ -353,7 +380,7 @@ function extractHubCloud(hubCloudUrl, baseMeta) {
               break;
             }
             try {
-              const r = yield fetch(cur, { method: "GET", headers: { "User-Agent": USER_AGENT, Referer: finalLinksUrl }, redirect: "manual" });
+              const r = yield fetchWithTimeout(cur, { method: "GET", headers: { "User-Agent": USER_AGENT, Referer: finalLinksUrl }, redirect: "manual" }, 6000);
               const loc = r.headers.get("location");
               if (!loc) break;
               if (loc.includes("link=")) {
@@ -624,13 +651,14 @@ module.exports = { getStreams };
       }
     }
 
-    var headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (headRes.retryGet) {
-      var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-      return getRes.ok;
+    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    if (!isPreSignedGet) {
+      var headRes = await probe("HEAD", reqHeaders);
+      if (headRes.ok) return true;
+      if (!headRes.retryGet) return false;
     }
-    return false;
+    var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+    return getRes.ok;
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {
