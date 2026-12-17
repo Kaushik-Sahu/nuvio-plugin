@@ -50,6 +50,7 @@ function getPluginSettings() {
     serverFilter: typeof raw.serverFilter === "string" && raw.serverFilter ? raw.serverFilter : "all",
     maxPerQuality,
     verifyLinks: raw.verifyLinks !== false,
+    limitFileSize: raw.limitFileSize !== false,
     customDomain: /^https?:\/\//i.test(customDomain) ? customDomain : (customDomain ? `https://${customDomain}` : "")
   };
 }
@@ -73,6 +74,13 @@ async function onSettings() {
       label: "Max Links Per Resolution",
       placeholder: "2",
       description: "Enter how many best working links to show per resolution (e.g. 1, 2, 4). Enter 0 or all to show all; blank defaults to 2."
+    },
+    {
+      type: "toggle",
+      key: "limitFileSize",
+      label: "Prefer 700MB - 3GB Files",
+      defaultValue: true,
+      description: "Prefer files between >700MB and <3GB per resolution (falls back to all sizes if none match)."
     },
     { type: "header", label: "Server & Link Verification" },
     {
@@ -139,8 +147,32 @@ async function getCurrentDomain(settings) {
   return MAIN_URL;
 }
 
-async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000) {
-  if (!url || !/^https?:\/\//i.test(url)) return false;
+const MIN_SIZE_BYTES = 700 * 1024 * 1024;
+const MAX_SIZE_BYTES = 3 * 1024 * 1024 * 1024;
+
+function extractContentLength(resp, method, url, ctype) {
+  const isHls = /\.m3u8(\?|$)/i.test(url) || String(ctype || "").toLowerCase().includes("mpegurl");
+  if (isHls) return 0;
+  const cRange = resp.headers && resp.headers.get && resp.headers.get("content-range");
+  if (cRange) {
+    const rm = String(cRange).match(/\/(\d+)\s*$/);
+    if (rm) {
+      const total = parseInt(rm[1], 10);
+      if (!isNaN(total) && total >= 1048576) return total;
+    }
+  }
+  if (method === "HEAD" || resp.status === 200) {
+    const cLen = resp.headers && resp.headers.get && resp.headers.get("content-length");
+    if (cLen) {
+      const len = parseInt(cLen, 10);
+      if (!isNaN(len) && len >= 1048576) return len;
+    }
+  }
+  return 0;
+}
+
+async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000, needSize = false) {
+  if (!url || !/^https?:\/\//i.test(url)) return { ok: false, sizeBytes: 0 };
   const reqHeaders = {
     "User-Agent": HEADERS["User-Agent"],
     ...extraHeaders
@@ -158,27 +190,55 @@ async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000) {
       ]);
       clearTimeout(timerId);
       const ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
+      const isHls = /\.m3u8(\?|$)/i.test(url) || ctype.toLowerCase().includes("mpegurl");
       if (resp.ok && ctype.toLowerCase().includes("text/html")) {
-        return { ok: false, retryGet: false };
+        return { ok: false, retryGet: false, sizeBytes: 0, isHls };
       }
       if (resp.ok || resp.status === 206) {
-        return { ok: true, retryGet: false };
+        return { ok: true, retryGet: false, sizeBytes: extractContentLength(resp, method, url, ctype), isHls };
       }
-      return { ok: false, retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403) };
+      return {
+        ok: false,
+        retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403),
+        sizeBytes: 0,
+        isHls
+      };
     } catch (e) {
       clearTimeout(timerId);
-      return { ok: false, retryGet: false };
+      return { ok: false, retryGet: false, sizeBytes: 0, isHls: false };
     }
   }
 
   const isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
   if (!isPreSignedGet) {
     const headRes = await probe("HEAD", reqHeaders);
-    if (headRes.ok) return true;
-    if (!headRes.retryGet) return false;
+    if (headRes.ok) {
+      if (needSize && !headRes.sizeBytes && !headRes.isHls) {
+        const rangeFill = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
+        return { ok: true, sizeBytes: rangeFill.sizeBytes || 0 };
+      }
+      return { ok: true, sizeBytes: headRes.sizeBytes || 0 };
+    }
+    if (!headRes.retryGet) return { ok: false, sizeBytes: 0 };
   }
   const getRes = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
-  return getRes.ok;
+  return { ok: getRes.ok, sizeBytes: getRes.sizeBytes || 0 };
+}
+
+function filterSizeRangeByResolution(items) {
+  const hasInRange = {};
+  for (const s of items) {
+    const b = s._sizeBytes || 0;
+    if (b > MIN_SIZE_BYTES && b < MAX_SIZE_BYTES) {
+      hasInRange[s.quality || "Unknown"] = true;
+    }
+  }
+  return items.filter((s) => {
+    const key = s.quality || "Unknown";
+    if (!hasInRange[key]) return true;
+    const b = s._sizeBytes || 0;
+    return b > MIN_SIZE_BYTES && b < MAX_SIZE_BYTES;
+  });
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
@@ -194,11 +254,13 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
 }
 
 function formatBytes(bytes) {
-  if (!bytes || bytes === 0) return "Unknown";
+  if (!bytes || bytes <= 0) return undefined;
   const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+  if (bytes >= k ** 4) return `${parseFloat((bytes / (k ** 4)).toFixed(2))} TB`;
+  if (bytes >= k ** 3) return `${parseFloat((bytes / (k ** 3)).toFixed(2))} GB`;
+  if (bytes >= k ** 2) return `${parseFloat((bytes / (k ** 2)).toFixed(1))} MB`;
+  if (bytes >= k) return `${parseFloat((bytes / k).toFixed(1))} KB`;
+  return `${bytes} B`;
 }
 
 function extractAudioLanguages(fileName, postTitle) {
@@ -1164,10 +1226,26 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
     let workingStreams = streams;
     if (settings.verifyLinks && streams.length > 0) {
       const checks = await Promise.all(
-        streams.map((s) => verifyStreamUrl(s.url, s.headers || {}))
+        streams.map((s) => verifyStreamUrl(s.url, s.headers || {}, 5000, !s._sizeBytes))
       );
-      workingStreams = streams.filter((_, idx) => checks[idx]);
+      workingStreams = streams.filter((s, idx) => {
+        if (!checks[idx] || !checks[idx].ok) return false;
+        if (!s._sizeBytes && checks[idx].sizeBytes > 0) {
+          s._sizeBytes = checks[idx].sizeBytes;
+          s.size = formatBytes(checks[idx].sizeBytes);
+        }
+        return true;
+      });
+      workingStreams.sort((a, b) => {
+        if (b._qualityRank !== a._qualityRank) return b._qualityRank - a._qualityRank;
+        if (b._serverRank !== a._serverRank) return b._serverRank - a._serverRank;
+        return b._sizeBytes - a._sizeBytes;
+      });
       console.log(`[HDHub4u] Verified links: ${workingStreams.length}/${streams.length} working`);
+    }
+
+    if (settings.limitFileSize && workingStreams.length > 0) {
+      workingStreams = filterSizeRangeByResolution(workingStreams);
     }
 
     if (settings.maxPerQuality > 0) {

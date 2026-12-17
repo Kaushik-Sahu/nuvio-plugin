@@ -1,6 +1,6 @@
 {
   "name": "Custom plugin",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "Fixed and custom stream scraper repository for Nuvio",
   "author": "Custom",
   "scrapers": [
@@ -8,7 +8,7 @@
       "id": "hdhub4u-fixed",
       "name": "HDHub4u (Fixed)",
       "description": "HDHub4u direct links using search.pingora.fyi, IMDb matching, link verification, top-N per quality, and best-first ordering",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "supportedTypes": [
         "movie",
         "tv"
@@ -30,7 +30,7 @@
       "id": "4khdhub-fixed",
       "name": "4KHDHub (Fixed)",
       "description": "4KHDHub direct links with fixed title matching, multi-hop 10Gbps redirects, Pixeldrain API resolution, and Watch Online decoding",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "supportedTypes": [
         "movie",
         "tv"
@@ -50,7 +50,7 @@
       "id": "uhdmovies-fixed",
       "name": "UHDMovies (Fixed)",
       "description": "UHDMovies streaming with QuickJS Cheerio TV episode anchor fix (replaces unsupported .is())",
-      "version": "1.2.2",
+      "version": "1.2.3",
       "supportedTypes": [
         "movie",
         "tv"
@@ -70,7 +70,7 @@
       "id": "moviesmod-fixed",
       "name": "MoviesMod (Fixed)",
       "description": "MoviesMod streaming with QuickJS Cheerio sibling fix (replaces unsupported .nextAll())",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "supportedTypes": [
         "movie",
         "tv"
@@ -90,7 +90,7 @@
       "id": "dvdplay-fixed",
       "name": "DVDPlay (Fixed)",
       "description": "DVDPlay direct links with QuickJS timeout fix (replaces unsupported AbortSignal.timeout())",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "supportedTypes": [
         "movie",
         "tv"
@@ -112,7 +112,7 @@
       "id": "streamflix-fixed",
       "name": "StreamFlix (Fixed)",
       "description": "StreamFlix API with Firebase RTDB REST fallback for TV episodes (replaces Node ws requirement)",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "supportedTypes": [
         "movie",
         "tv"
@@ -133,7 +133,7 @@
       "id": "dahmermovies",
       "name": "DahmerMovies",
       "description": "Dahmer Movies streaming service. Can be slow at times to fetch and stream. Only use if needed.",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -154,7 +154,7 @@
       "id": "mallumv",
       "name": "MalluMV",
       "description": "MalluMV direct links with support for Tamil, Telugu, Hindi, Malayalam, and Kannada movies",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie"
@@ -179,7 +179,7 @@
       "id": "vidlink",
       "name": "Vidlink",
       "description": "Vidlink streaming with encrypted TMDB ID support for movies and TV shows",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -201,7 +201,7 @@
       "id": "showbox",
       "name": "ShowBox",
       "description": "ShowBox streaming with multiple quality options and versions",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -223,7 +223,7 @@
       "id": "anime4u",
       "name": "Anime4U",
       "description": "Anime4U Hindi dubbed & multi-audio anime movies and series via a4u.hublinks.space API, FilePress, HubCloud, and Pixeldrain",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "supportedTypes": [
         "movie",
         "tv"
@@ -248,7 +248,7 @@
       "id": "movieblast",
       "name": "MovieBlast",
       "description": "Direct links via MovieBlast API with multi-language support",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -272,7 +272,7 @@
       "id": "moviesdrive",
       "name": "MoviesDrive",
       "description": "MoviesDrive streaming with HubCloud and Google Drive extraction",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -295,7 +295,7 @@
       "id": "kurage",
       "name": "Kurage",
       "description": "Kurage.live anime streaming with tRPC API and multi-server proxy support",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",
@@ -316,7 +316,7 @@
       "id": "anizone",
       "name": "AniZone",
       "description": "AniZone high-quality anime streaming with multi-audio and soft subtitles",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Nuvio Team",
       "supportedTypes": [
         "movie",

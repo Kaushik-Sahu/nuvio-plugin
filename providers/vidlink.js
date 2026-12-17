@@ -459,11 +459,14 @@ function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episodeNum = 
 }
 module.exports = { getStreams };
 
-// === Nuvio Custom Plugin Enhancer (Quality Filter, Best-First Sort, Link Verify, Top-N Cap, Audio Language) ===
+// === Nuvio Custom Plugin Enhancer (Quality Filter, Best-First Sort, Link Verify, Size Probe & Range Filter, Top-N Cap, Audio Language) ===
 (function () {
   var __marker = "__nuvioEnhancedApplied";
   if (typeof globalThis !== "undefined" && globalThis[__marker]) return;
   if (typeof globalThis !== "undefined") globalThis[__marker] = true;
+
+  var __MIN_SIZE_BYTES = 700 * 1024 * 1024;
+  var __MAX_SIZE_BYTES = 3 * 1024 * 1024 * 1024;
 
   var __origGetStreams = (typeof module !== "undefined" && module.exports && module.exports.getStreams) || (typeof globalThis !== "undefined" && globalThis.getStreams);
   var __origOnSettings = (typeof module !== "undefined" && module.exports && module.exports.onSettings) || (typeof globalThis !== "undefined" && globalThis.onSettings);
@@ -485,7 +488,8 @@ module.exports = { getStreams };
       q720: raw.q720 !== false,
       q480: raw.q480 !== false,
       maxPerQuality: maxPerQuality,
-      verifyLinks: raw.verifyLinks !== false
+      verifyLinks: raw.verifyLinks !== false,
+      limitFileSize: raw.limitFileSize !== false
     };
   }
 
@@ -535,10 +539,35 @@ module.exports = { getStreams };
   }
 
   function __parseSizeBytes(sizeStr) {
-    var m = String(sizeStr || "").match(/([\d.]+)\s*(TB|GB|MB|KB)/i);
+    var m = String(sizeStr || "").match(/([\d.]+)\s*(TB|GB|MB|KB)\b/i);
     if (!m) return 0;
+    var val = parseFloat(m[1]);
+    if (isNaN(val) || val <= 0) return 0;
     var mult = { TB: 1099511627776, GB: 1073741824, MB: 1048576, KB: 1024 };
-    return parseFloat(m[1]) * (mult[m[2].toUpperCase()] || 0);
+    return val * (mult[m[2].toUpperCase()] || 0);
+  }
+
+  function __formatSizeBytes(bytes) {
+    if (!bytes || bytes <= 0) return undefined;
+    if (bytes >= 1099511627776) return parseFloat((bytes / 1099511627776).toFixed(2)) + " TB";
+    if (bytes >= 1073741824) return parseFloat((bytes / 1073741824).toFixed(2)) + " GB";
+    if (bytes >= 1048576) return parseFloat((bytes / 1048576).toFixed(1)) + " MB";
+    if (bytes >= 1024) return parseFloat((bytes / 1024).toFixed(1)) + " KB";
+    return bytes + " B";
+  }
+
+  function __extractSizeFromStream(s) {
+    var bytes = __parseSizeBytes(s.size);
+    if (bytes > 0) return { sizeBytes: bytes, sizeLabel: __formatSizeBytes(bytes) };
+    var sources = [String(s.title || ""), String(s.name || "")];
+    for (var i = 0; i < sources.length; i++) {
+      var m = sources[i].match(/([\d.]+)\s*(TB|GB|MB)\b/i);
+      if (m) {
+        bytes = __parseSizeBytes(m[0]);
+        if (bytes > 0) return { sizeBytes: bytes, sizeLabel: __formatSizeBytes(bytes) };
+      }
+    }
+    return { sizeBytes: 0, sizeLabel: undefined };
   }
 
   function __extractAudioLanguages(title, name) {
@@ -582,10 +611,31 @@ module.exports = { getStreams };
     return undefined;
   }
 
-  async function __verifyUrl(url, extraHeaders, timeoutMs) {
-    if (!url) return false;
-    if (/^magnet:/i.test(url)) return true;
-    if (!/^https?:\/\//i.test(url)) return false;
+  function __extractContentLength(resp, method, url, ctype) {
+    var isHls = /\.m3u8(\?|$)/i.test(url) || String(ctype || "").toLowerCase().indexOf("mpegurl") >= 0;
+    if (isHls) return 0;
+    var cRange = resp.headers && resp.headers.get && resp.headers.get("content-range");
+    if (cRange) {
+      var rm = String(cRange).match(/\/(\d+)\s*$/);
+      if (rm) {
+        var total = parseInt(rm[1], 10);
+        if (!isNaN(total) && total >= 1048576) return total;
+      }
+    }
+    if (method === "HEAD" || resp.status === 200) {
+      var cLen = resp.headers && resp.headers.get && resp.headers.get("content-length");
+      if (cLen) {
+        var len = parseInt(cLen, 10);
+        if (!isNaN(len) && len >= 1048576) return len;
+      }
+    }
+    return 0;
+  }
+
+  async function __verifyUrl(url, extraHeaders, timeoutMs, needSize) {
+    if (!url) return { ok: false, sizeBytes: 0 };
+    if (/^magnet:/i.test(url)) return { ok: true, sizeBytes: 0 };
+    if (!/^https?:\/\//i.test(url)) return { ok: false, sizeBytes: 0 };
     var reqHeaders = Object.assign({
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }, extraHeaders || {});
@@ -599,26 +649,58 @@ module.exports = { getStreams };
         var resp = await Promise.race([fetch(url, { method: method, headers: headers }), timeoutPromise]);
         clearTimeout(timerId);
         var ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
-        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false };
-        if (resp.ok || resp.status === 206) return { ok: true, retryGet: false };
+        var isHls = /\.m3u8(\?|$)/i.test(url) || ctype.toLowerCase().indexOf("mpegurl") >= 0;
+        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false, sizeBytes: 0, isHls: isHls };
+        if (resp.ok || resp.status === 206) {
+          return {
+            ok: true,
+            retryGet: false,
+            sizeBytes: __extractContentLength(resp, method, url, ctype),
+            isHls: isHls
+          };
+        }
         return {
           ok: false,
-          retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403)
+          retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403),
+          sizeBytes: 0,
+          isHls: isHls
         };
       } catch (e) {
         clearTimeout(timerId);
-        return { ok: false, retryGet: false };
+        return { ok: false, retryGet: false, sizeBytes: 0, isHls: false };
       }
     }
 
     var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
     if (!isPreSignedGet) {
       var headRes = await probe("HEAD", reqHeaders);
-      if (headRes.ok) return true;
-      if (!headRes.retryGet) return false;
+      if (headRes.ok) {
+        if (needSize && !headRes.sizeBytes && !headRes.isHls) {
+          var rangeFill = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
+          return { ok: true, sizeBytes: rangeFill.sizeBytes || 0 };
+        }
+        return { ok: true, sizeBytes: headRes.sizeBytes || 0 };
+      }
+      if (!headRes.retryGet) return { ok: false, sizeBytes: 0 };
     }
     var getRes = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
-    return getRes.ok;
+    return { ok: getRes.ok, sizeBytes: getRes.sizeBytes || 0 };
+  }
+
+  function __filterSizeRangeByResolution(items) {
+    var hasInRange = {};
+    for (var i = 0; i < items.length; i++) {
+      var b = items[i].sizeBytes || 0;
+      if (b > __MIN_SIZE_BYTES && b < __MAX_SIZE_BYTES) {
+        hasInRange[items[i].stream.quality || "Auto"] = true;
+      }
+    }
+    return items.filter(function (item) {
+      var key = item.stream.quality || "Auto";
+      if (!hasInRange[key]) return true;
+      var b = item.sizeBytes || 0;
+      return b > __MIN_SIZE_BYTES && b < __MAX_SIZE_BYTES;
+    });
   }
 
   async function __enhancedGetStreams(tmdbId, mediaType, season, episode) {
@@ -633,14 +715,16 @@ module.exports = { getStreams };
         var rank = __qualityRank(s.quality, s.title, s.name);
         var qLabel = __qualityLabel(rank, s.quality);
         var lang = (s.language && String(s.language).trim()) ? s.language : __extractAudioLanguages(s.title, s.name);
+        var sizeInfo = __extractSizeFromStream(s);
         return {
           stream: Object.assign({}, s, {
             quality: qLabel,
+            size: sizeInfo.sizeLabel,
             language: lang || undefined
           }),
           rank: rank,
           serverRank: __serverPriority(s.name, s.title),
-          sizeBytes: __parseSizeBytes(s.size),
+          sizeBytes: sizeInfo.sizeBytes,
           origName: String(s.name || s.provider || "Stream")
         };
       })
@@ -656,9 +740,25 @@ module.exports = { getStreams };
 
     if (settings.verifyLinks && normalized.length > 0) {
       var checks = await Promise.all(normalized.map(function (item) {
-        return __verifyUrl(item.stream.url, item.stream.headers, 5000);
+        return __verifyUrl(item.stream.url, item.stream.headers, 5000, item.sizeBytes <= 0);
       }));
-      normalized = normalized.filter(function (_, idx) { return checks[idx]; });
+      normalized = normalized.filter(function (item, idx) {
+        if (!checks[idx] || !checks[idx].ok) return false;
+        if (item.sizeBytes <= 0 && checks[idx].sizeBytes > 0) {
+          item.sizeBytes = checks[idx].sizeBytes;
+          item.stream.size = __formatSizeBytes(checks[idx].sizeBytes);
+        }
+        return true;
+      });
+      normalized.sort(function (a, b) {
+        if (b.rank !== a.rank) return b.rank - a.rank;
+        if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
+        return b.sizeBytes - a.sizeBytes;
+      });
+    }
+
+    if (settings.limitFileSize && normalized.length > 0) {
+      normalized = __filterSizeRangeByResolution(normalized);
     }
 
     if (settings.maxPerQuality > 0) {
@@ -676,7 +776,7 @@ module.exports = { getStreams };
       var prefix = "[" + String(idx + 1).padStart(2, "0") + "] ";
       var cleanOrig = item.origName.replace(/^\[\d+\]\s*/, "");
       return Object.assign({}, item.stream, {
-        name: prefix + item.stream.quality + " • " + cleanOrig
+        name: prefix + item.stream.quality + " \u2022 " + cleanOrig
       });
     });
   }
@@ -698,6 +798,15 @@ module.exports = { getStreams };
     if (!existingKeys.q1080) additions.push({ type: "toggle", key: "q1080", label: "Include 1080p", defaultValue: true });
     if (!existingKeys.q720) additions.push({ type: "toggle", key: "q720", label: "Include 720p", defaultValue: true });
     if (!existingKeys.q480) additions.push({ type: "toggle", key: "q480", label: "Include 480p", defaultValue: true });
+    if (!existingKeys.limitFileSize) {
+      additions.push({
+        type: "toggle",
+        key: "limitFileSize",
+        label: "Prefer 700MB - 3GB Files",
+        defaultValue: true,
+        description: "Prefer files between >700MB and <3GB per resolution (falls back to all sizes if none match)."
+      });
+    }
     if (!existingKeys.maxPerQuality) {
       additions.push({
         type: "text",
