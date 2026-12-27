@@ -130,10 +130,10 @@ async function getCurrentDomain(settings) {
     return MAIN_URL;
   }
   try {
-    const response = await fetch(DOMAINS_URL, {
+    const response = await fetchWithTimeout(DOMAINS_URL, {
       method: "GET",
       headers: { "User-Agent": HEADERS["User-Agent"] }
-    });
+    }, 8000);
     if (response.ok) {
       const data = await response.json();
       if (data && data.HDHUB4u) {
@@ -149,13 +149,44 @@ async function getCurrentDomain(settings) {
 
 const MIN_SIZE_BYTES = 700 * 1024 * 1024;
 const MAX_SIZE_BYTES = 3 * 1024 * 1024 * 1024;
+const VERIFY_CONCURRENCY = 5;
+const MANIFEST_URL_RE = /\.(?:m3u8|mpd)(?:\?|$)/i;
+const CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
+const HTTP_URL_RE = /^https?:\/\//i;
+const PRESIGNED_GET_RE = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i;
+
+function isManifestResponse(url, ctype) {
+  const lower = String(ctype || "").toLowerCase();
+  return MANIFEST_URL_RE.test(url) || lower.includes("mpegurl") || lower.includes("dash+xml");
+}
+
+function cancelResponseBody(resp) {
+  if (resp && resp.body && typeof resp.body.cancel === "function") {
+    try { resp.body.cancel(); } catch (e) {}
+  }
+}
+
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit > 0 ? limit : 1, items.length);
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  const pool = [];
+  for (let i = 0; i < workerCount; i++) pool.push(runWorker());
+  await Promise.all(pool);
+  return results;
+}
 
 function extractContentLength(resp, method, url, ctype) {
-  const isHls = /\.m3u8(\?|$)/i.test(url) || String(ctype || "").toLowerCase().includes("mpegurl");
-  if (isHls) return 0;
+  if (isManifestResponse(url, ctype)) return 0;
   const cRange = resp.headers && resp.headers.get && resp.headers.get("content-range");
   if (cRange) {
-    const rm = String(cRange).match(/\/(\d+)\s*$/);
+    const rm = String(cRange).match(CONTENT_RANGE_TOTAL_RE);
     if (rm) {
       const total = parseInt(rm[1], 10);
       if (!isNaN(total) && total >= 1048576) return total;
@@ -172,48 +203,42 @@ function extractContentLength(resp, method, url, ctype) {
 }
 
 async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000, needSize = false) {
-  if (!url || !/^https?:\/\//i.test(url)) return { ok: false, sizeBytes: 0 };
+  if (!url || !HTTP_URL_RE.test(url)) return { ok: false, sizeBytes: 0 };
   const reqHeaders = {
     "User-Agent": HEADERS["User-Agent"],
     ...extraHeaders
   };
 
   async function probe(method, headers) {
-    let timerId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timerId = setTimeout(() => reject(new Error("timeout")), timeoutMs);
-    });
     try {
-      const resp = await Promise.race([
-        fetch(url, { method, headers }),
-        timeoutPromise
-      ]);
-      clearTimeout(timerId);
+      const resp = await fetchWithTimeout(url, { method, headers }, timeoutMs);
       const ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
-      const isHls = /\.m3u8(\?|$)/i.test(url) || ctype.toLowerCase().includes("mpegurl");
-      if (resp.ok && ctype.toLowerCase().includes("text/html")) {
-        return { ok: false, retryGet: false, sizeBytes: 0, isHls };
+      const isManifest = isManifestResponse(url, ctype);
+      const ok = resp.ok || resp.status === 206;
+      const sizeBytes = ok ? extractContentLength(resp, method, url, ctype) : 0;
+      if (method === "GET") cancelResponseBody(resp);
+      if (ctype.toLowerCase().includes("text/html")) {
+        return { ok: false, retryGet: false, sizeBytes: 0, isManifest };
       }
-      if (resp.ok || resp.status === 206) {
-        return { ok: true, retryGet: false, sizeBytes: extractContentLength(resp, method, url, ctype), isHls };
+      if (ok) {
+        return { ok: true, retryGet: false, sizeBytes, isManifest };
       }
       return {
         ok: false,
         retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403),
         sizeBytes: 0,
-        isHls
+        isManifest
       };
     } catch (e) {
-      clearTimeout(timerId);
-      return { ok: false, retryGet: false, sizeBytes: 0, isHls: false };
+      return { ok: false, retryGet: false, sizeBytes: 0, isManifest: false };
     }
   }
 
-  const isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+  const isPreSignedGet = PRESIGNED_GET_RE.test(url);
   if (!isPreSignedGet) {
     const headRes = await probe("HEAD", reqHeaders);
     if (headRes.ok) {
-      if (needSize && !headRes.sizeBytes && !headRes.isHls) {
+      if (needSize && !headRes.sizeBytes && !headRes.isManifest) {
         const rangeFill = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
         return { ok: true, sizeBytes: rangeFill.sizeBytes || 0 };
       }
@@ -242,12 +267,19 @@ function filterSizeRangeByResolution(items) {
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const fetchOptions = controller ? { ...options, signal: controller.signal } : options;
   let timerId;
   const timeoutPromise = new Promise((_, reject) => {
-    timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    timerId = setTimeout(() => {
+      if (controller) {
+        try { controller.abort(); } catch (e) {}
+      }
+      reject(new Error(`Timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
   });
   try {
-    return await Promise.race([fetch(url, options), timeoutPromise]);
+    return await Promise.race([fetch(url, fetchOptions), timeoutPromise]);
   } finally {
     clearTimeout(timerId);
   }
@@ -1216,7 +1248,15 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
       })
       .filter((s) => isQualityAllowed(s._qualityRank, settings) && isServerAllowed(s._serverName, settings.serverFilter));
 
-    // Order strictly from 4K (2160) down to lower resolutions, then preferred server (FSLv2 first), then size descending
+    // Deduplicate URLs before probing and order strictly from 4K down to lower resolutions
+    const seenUrls = new Set();
+    streams = streams.filter((s) => {
+      const cleanUrl = String((s && s.url) || "").trim();
+      if (!cleanUrl || seenUrls.has(cleanUrl)) return false;
+      seenUrls.add(cleanUrl);
+      s.url = cleanUrl;
+      return true;
+    });
     streams.sort((a, b) => {
       if (b._qualityRank !== a._qualityRank) return b._qualityRank - a._qualityRank;
       if (b._serverRank !== a._serverRank) return b._serverRank - a._serverRank;
@@ -1225,22 +1265,30 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
 
     let workingStreams = streams;
     if (settings.verifyLinks && streams.length > 0) {
-      const checks = await Promise.all(
-        streams.map((s) => verifyStreamUrl(s.url, s.headers || {}, 5000, !s._sizeBytes))
-      );
+      const probeCache = {};
+      const checks = await mapWithConcurrency(streams, VERIFY_CONCURRENCY, (s) => {
+        if (!probeCache[s.url]) {
+          probeCache[s.url] = verifyStreamUrl(s.url, s.headers || {}, 5000, !s._sizeBytes);
+        }
+        return probeCache[s.url];
+      });
+      let anySizeUpdated = false;
       workingStreams = streams.filter((s, idx) => {
         if (!checks[idx] || !checks[idx].ok) return false;
         if (!s._sizeBytes && checks[idx].sizeBytes > 0) {
           s._sizeBytes = checks[idx].sizeBytes;
           s.size = formatBytes(checks[idx].sizeBytes);
+          anySizeUpdated = true;
         }
         return true;
       });
-      workingStreams.sort((a, b) => {
-        if (b._qualityRank !== a._qualityRank) return b._qualityRank - a._qualityRank;
-        if (b._serverRank !== a._serverRank) return b._serverRank - a._serverRank;
-        return b._sizeBytes - a._sizeBytes;
-      });
+      if (anySizeUpdated) {
+        workingStreams.sort((a, b) => {
+          if (b._qualityRank !== a._qualityRank) return b._qualityRank - a._qualityRank;
+          if (b._serverRank !== a._serverRank) return b._serverRank - a._serverRank;
+          return b._sizeBytes - a._sizeBytes;
+        });
+      }
       console.log(`[HDHub4u] Verified links: ${workingStreams.length}/${streams.length} working`);
     }
 

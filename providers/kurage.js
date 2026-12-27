@@ -57,11 +57,28 @@ var DEFAULT_HEADERS = {
 };
 
 // src/kurage/utils.js
+function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const fetchOptions = controller ? __spreadProps(__spreadValues({}, options), { signal: controller.signal }) : options;
+  let timerId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      if (controller) {
+        try { controller.abort(); } catch (e) {}
+      }
+      reject(new Error(`Timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return Promise.race([fetch(url, fetchOptions), timeoutPromise]).then(
+    (res) => { clearTimeout(timerId); return res; },
+    (err) => { clearTimeout(timerId); throw err; }
+  );
+}
 function fetchText(_0) {
   return __async(this, arguments, function* (url, options = {}) {
-    const response = yield fetch(url, __spreadProps(__spreadValues({}, options), {
+    const response = yield fetchWithTimeout(url, __spreadProps(__spreadValues({}, options), {
       headers: __spreadValues(__spreadValues({}, DEFAULT_HEADERS), options.headers || {})
-    }));
+    }), options.timeout || 10000);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${url}`);
     }
@@ -220,10 +237,15 @@ function getStreams(tmdbId, mediaType, season, episode) {
         }
       });
       const allStreams = [];
+      if (!Array.isArray(data)) {
+        return allStreams;
+      }
       data.forEach((r) => {
         var _a, _b, _c;
-        const servers = ((_c = (_b = (_a = r.result) == null ? void 0 : _a.data) == null ? void 0 : _b.json) == null ? void 0 : _c.servers) || [];
+        const servers = ((_c = (_b = (_a = r == null ? void 0 : r.result) == null ? void 0 : _a.data) == null ? void 0 : _b.json) == null ? void 0 : _c.servers) || [];
+        if (!Array.isArray(servers)) return;
         servers.forEach((server) => {
+          if (!server || !server.url) return;
           const url2 = server.url.startsWith("/") ? `${KURAGE_BASE}${server.url}` : server.url;
           let extraHeaders = {};
           try {
@@ -263,6 +285,41 @@ module.exports = { getStreams };
 
   var __MIN_SIZE_BYTES = 700 * 1024 * 1024;
   var __MAX_SIZE_BYTES = 3 * 1024 * 1024 * 1024;
+  var __VERIFY_CONCURRENCY = 5;
+  var __SIZE_MULT = { TB: 1099511627776, GB: 1073741824, MB: 1048576, KB: 1024 };
+
+  var __Q_2160_RE = /\b(2160P|4K)\b/;
+  var __Q_1440_RE = /\b1440P\b/;
+  var __Q_1080_RE = /\b1080P\b/;
+  var __Q_720_RE = /\b720P\b/;
+  var __Q_480_RE = /\b480P\b/;
+  var __SIZE_PARSE_RE = /([\d.]+)\s*(TB|GB|MB|KB)\b/i;
+  var __SIZE_TITLE_RE = /([\d.]+)\s*(TB|GB|MB)\b/i;
+  var __MULTI_RE = /\b(multi[\s.-]?audio|multi)\b/i;
+  var __DUAL_RE = /\bdual[\s.-]?audio\b/i;
+  var __MANIFEST_URL_RE = /\.(?:m3u8|mpd)(?:\?|$)/i;
+  var __CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
+  var __MAGNET_RE = /^magnet:/i;
+  var __HTTP_RE = /^https?:\/\//i;
+  var __PRESIGNED_RE = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i;
+  var __RANK_PREFIX_RE = /^\[\d+\]\s*/;
+  var __LANG_PATTERNS = [
+    ["Hindi", /\b(hindi|hin)\b/i],
+    ["English", /\b(english|eng)\b/i],
+    ["Malayalam", /\b(malayalam|mal)\b/i],
+    ["Tamil", /\b(tamil|tam)\b/i],
+    ["Telugu", /\b(telugu|tel)\b/i],
+    ["Kannada", /\b(kannada|kan)\b/i],
+    ["Punjabi", /\bpunjabi\b/i],
+    ["Marathi", /\bmarathi\b/i],
+    ["Bengali", /\b(bengali|bangla)\b/i],
+    ["Japanese", /\b(japanese|jap|jpn|sub|dub)\b/i],
+    ["Korean", /\b(korean|kor)\b/i],
+    ["Spanish", /\b(spanish|spa)\b/i],
+    ["French", /\b(french|fre|fra)\b/i],
+    ["German", /\b(german|ger|deu)\b/i],
+    ["Arabic", /\b(arabic|ara)\b/i]
+  ];
 
   var __origGetStreams = (typeof module !== "undefined" && module.exports && module.exports.getStreams) || (typeof globalThis !== "undefined" && globalThis.getStreams);
   var __origOnSettings = (typeof module !== "undefined" && module.exports && module.exports.onSettings) || (typeof globalThis !== "undefined" && globalThis.onSettings);
@@ -297,11 +354,11 @@ module.exports = { getStreams };
     if (q.indexOf("720") >= 0) return 720;
     if (q.indexOf("480") >= 0) return 480;
     var text = (String(title || "") + " " + String(name || "")).toUpperCase();
-    if (/\b(2160P|4K)\b/.test(text)) return 2160;
-    if (/\b1440P\b/.test(text)) return 1440;
-    if (/\b1080P\b/.test(text)) return 1080;
-    if (/\b720P\b/.test(text)) return 720;
-    if (/\b480P\b/.test(text)) return 480;
+    if (__Q_2160_RE.test(text)) return 2160;
+    if (__Q_1440_RE.test(text)) return 1440;
+    if (__Q_1080_RE.test(text)) return 1080;
+    if (__Q_720_RE.test(text)) return 720;
+    if (__Q_480_RE.test(text)) return 480;
     return 0;
   }
 
@@ -335,12 +392,11 @@ module.exports = { getStreams };
   }
 
   function __parseSizeBytes(sizeStr) {
-    var m = String(sizeStr || "").match(/([\d.]+)\s*(TB|GB|MB|KB)\b/i);
+    var m = String(sizeStr || "").match(__SIZE_PARSE_RE);
     if (!m) return 0;
     var val = parseFloat(m[1]);
     if (isNaN(val) || val <= 0) return 0;
-    var mult = { TB: 1099511627776, GB: 1073741824, MB: 1048576, KB: 1024 };
-    return val * (mult[m[2].toUpperCase()] || 0);
+    return val * (__SIZE_MULT[m[2].toUpperCase()] || 0);
   }
 
   function __formatSizeBytes(bytes) {
@@ -357,7 +413,7 @@ module.exports = { getStreams };
     if (bytes > 0) return { sizeBytes: bytes, sizeLabel: __formatSizeBytes(bytes) };
     var sources = [String(s.title || ""), String(s.name || "")];
     for (var i = 0; i < sources.length; i++) {
-      var m = sources[i].match(/([\d.]+)\s*(TB|GB|MB)\b/i);
+      var m = sources[i].match(__SIZE_TITLE_RE);
       if (m) {
         bytes = __parseSizeBytes(m[0]);
         if (bytes > 0) return { sizeBytes: bytes, sizeLabel: __formatSizeBytes(bytes) };
@@ -368,34 +424,17 @@ module.exports = { getStreams };
 
   function __extractAudioLanguages(title, name) {
     var sources = [String(title || ""), String(name || "")];
-    var patterns = [
-      ["Hindi", /\b(hindi|hin)\b/i],
-      ["English", /\b(english|eng)\b/i],
-      ["Malayalam", /\b(malayalam|mal)\b/i],
-      ["Tamil", /\b(tamil|tam)\b/i],
-      ["Telugu", /\b(telugu|tel)\b/i],
-      ["Kannada", /\b(kannada|kan)\b/i],
-      ["Punjabi", /\bpunjabi\b/i],
-      ["Marathi", /\bmarathi\b/i],
-      ["Bengali", /\b(bengali|bangla)\b/i],
-      ["Japanese", /\b(japanese|jap|jpn|sub|dub)\b/i],
-      ["Korean", /\b(korean|kor)\b/i],
-      ["Spanish", /\b(spanish|spa)\b/i],
-      ["French", /\b(french|fre|fra)\b/i],
-      ["German", /\b(german|ger|deu)\b/i],
-      ["Arabic", /\b(arabic|ara)\b/i]
-    ];
     for (var i = 0; i < sources.length; i++) {
       var text = sources[i];
       if (!text) continue;
       var found = [];
-      for (var j = 0; j < patterns.length; j++) {
-        if (patterns[j][1].test(text) && found.indexOf(patterns[j][0]) < 0) {
-          found.push(patterns[j][0]);
+      for (var j = 0; j < __LANG_PATTERNS.length; j++) {
+        if (__LANG_PATTERNS[j][1].test(text) && found.indexOf(__LANG_PATTERNS[j][0]) < 0) {
+          found.push(__LANG_PATTERNS[j][0]);
         }
       }
-      var isMulti = /\b(multi[\s.-]?audio|multi)\b/i.test(text);
-      var isDual = /\bdual[\s.-]?audio\b/i.test(text);
+      var isMulti = __MULTI_RE.test(text);
+      var isDual = __DUAL_RE.test(text);
       if (found.length > 0) {
         if (isMulti && found.length === 1) return found[0] + " (Multi Audio)";
         if (isDual && found.length === 1) return found[0] + " (Dual Audio)";
@@ -407,12 +446,16 @@ module.exports = { getStreams };
     return undefined;
   }
 
+  function __isManifestResponse(url, ctype) {
+    var lower = String(ctype || "").toLowerCase();
+    return __MANIFEST_URL_RE.test(url) || lower.indexOf("mpegurl") >= 0 || lower.indexOf("dash+xml") >= 0;
+  }
+
   function __extractContentLength(resp, method, url, ctype) {
-    var isHls = /\.m3u8(\?|$)/i.test(url) || String(ctype || "").toLowerCase().indexOf("mpegurl") >= 0;
-    if (isHls) return 0;
+    if (__isManifestResponse(url, ctype)) return 0;
     var cRange = resp.headers && resp.headers.get && resp.headers.get("content-range");
     if (cRange) {
-      var rm = String(cRange).match(/\/(\d+)\s*$/);
+      var rm = String(cRange).match(__CONTENT_RANGE_TOTAL_RE);
       if (rm) {
         var total = parseInt(rm[1], 10);
         if (!isNaN(total) && total >= 1048576) return total;
@@ -428,50 +471,84 @@ module.exports = { getStreams };
     return 0;
   }
 
+  function __cancelBody(resp) {
+    if (resp && resp.body && typeof resp.body.cancel === "function") {
+      try { resp.body.cancel(); } catch (e) {}
+    }
+  }
+
+  async function __mapWithConcurrency(items, limit, worker) {
+    var results = new Array(items.length);
+    var nextIndex = 0;
+    var workerCount = Math.min(limit > 0 ? limit : 1, items.length);
+    async function runWorker() {
+      while (nextIndex < items.length) {
+        var idx = nextIndex++;
+        results[idx] = await worker(items[idx], idx);
+      }
+    }
+    var pool = [];
+    for (var i = 0; i < workerCount; i++) pool.push(runWorker());
+    await Promise.all(pool);
+    return results;
+  }
+
+  function __compareNormalized(a, b) {
+    if (b.rank !== a.rank) return b.rank - a.rank;
+    if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
+    return b.sizeBytes - a.sizeBytes;
+  }
+
   async function __verifyUrl(url, extraHeaders, timeoutMs, needSize) {
     if (!url) return { ok: false, sizeBytes: 0 };
-    if (/^magnet:/i.test(url)) return { ok: true, sizeBytes: 0 };
-    if (!/^https?:\/\//i.test(url)) return { ok: false, sizeBytes: 0 };
+    if (__MAGNET_RE.test(url)) return { ok: true, sizeBytes: 0 };
+    if (!__HTTP_RE.test(url)) return { ok: false, sizeBytes: 0 };
     var reqHeaders = Object.assign({
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }, extraHeaders || {});
 
     async function probe(method, headers) {
+      var controller = typeof AbortController === "function" ? new AbortController() : null;
       var timerId;
       var timeoutPromise = new Promise(function (_, reject) {
-        timerId = setTimeout(function () { reject(new Error("timeout")); }, timeoutMs || 5000);
+        timerId = setTimeout(function () {
+          if (controller) {
+            try { controller.abort(); } catch (e) {}
+          }
+          reject(new Error("timeout"));
+        }, timeoutMs || 5000);
       });
       try {
-        var resp = await Promise.race([fetch(url, { method: method, headers: headers }), timeoutPromise]);
+        var fetchOpts = { method: method, headers: headers };
+        if (controller) fetchOpts.signal = controller.signal;
+        var resp = await Promise.race([fetch(url, fetchOpts), timeoutPromise]);
         clearTimeout(timerId);
         var ctype = (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "";
-        var isHls = /\.m3u8(\?|$)/i.test(url) || ctype.toLowerCase().indexOf("mpegurl") >= 0;
-        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false, sizeBytes: 0, isHls: isHls };
-        if (resp.ok || resp.status === 206) {
-          return {
-            ok: true,
-            retryGet: false,
-            sizeBytes: __extractContentLength(resp, method, url, ctype),
-            isHls: isHls
-          };
+        var isManifest = __isManifestResponse(url, ctype);
+        var ok = resp.ok || resp.status === 206;
+        var sizeBytes = ok ? __extractContentLength(resp, method, url, ctype) : 0;
+        if (method === "GET") __cancelBody(resp);
+        if (ctype.toLowerCase().indexOf("text/html") >= 0) return { ok: false, retryGet: false, sizeBytes: 0, isManifest: isManifest };
+        if (ok) {
+          return { ok: true, retryGet: false, sizeBytes: sizeBytes, isManifest: isManifest };
         }
         return {
           ok: false,
           retryGet: method === "HEAD" && (resp.status === 405 || resp.status === 501 || resp.status === 400 || resp.status === 403),
           sizeBytes: 0,
-          isHls: isHls
+          isManifest: isManifest
         };
       } catch (e) {
         clearTimeout(timerId);
-        return { ok: false, retryGet: false, sizeBytes: 0, isHls: false };
+        return { ok: false, retryGet: false, sizeBytes: 0, isManifest: false };
       }
     }
 
-    var isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+    var isPreSignedGet = __PRESIGNED_RE.test(url);
     if (!isPreSignedGet) {
       var headRes = await probe("HEAD", reqHeaders);
       if (headRes.ok) {
-        if (needSize && !headRes.sizeBytes && !headRes.isHls) {
+        if (needSize && !headRes.sizeBytes && !headRes.isManifest) {
           var rangeFill = await probe("GET", Object.assign({}, reqHeaders, { Range: "bytes=0-1" }));
           return { ok: true, sizeBytes: rangeFill.sizeBytes || 0 };
         }
@@ -505,52 +582,59 @@ module.exports = { getStreams };
     var raw = await __origGetStreams(tmdbId, mediaType, season, episode);
     if (!Array.isArray(raw) || raw.length === 0) return [];
 
-    var normalized = raw
-      .filter(function (s) { return s && s.url; })
-      .map(function (s) {
-        var rank = __qualityRank(s.quality, s.title, s.name);
-        var qLabel = __qualityLabel(rank, s.quality);
-        var lang = (s.language && String(s.language).trim()) ? s.language : __extractAudioLanguages(s.title, s.name);
-        var sizeInfo = __extractSizeFromStream(s);
-        return {
-          stream: Object.assign({}, s, {
-            quality: qLabel,
-            size: sizeInfo.sizeLabel,
-            language: lang || undefined
-          }),
-          rank: rank,
-          serverRank: __serverPriority(s.name, s.title),
-          sizeBytes: sizeInfo.sizeBytes,
-          origName: String(s.name || s.provider || "Stream")
-        };
-      })
-      .filter(function (item) {
-        return __isQualityAllowed(item.rank, settings);
+    var seenUrls = {};
+    var normalized = [];
+    for (var i = 0; i < raw.length; i++) {
+      var s = raw[i];
+      if (!s || !s.url) continue;
+      var cleanUrl = String(s.url).trim();
+      if (!cleanUrl || (!__HTTP_RE.test(cleanUrl) && !__MAGNET_RE.test(cleanUrl))) continue;
+      if (seenUrls[cleanUrl]) continue;
+      seenUrls[cleanUrl] = true;
+
+      var rank = __qualityRank(s.quality, s.title, s.name);
+      if (!__isQualityAllowed(rank, settings)) continue;
+
+      var qLabel = __qualityLabel(rank, s.quality);
+      var lang = (s.language && String(s.language).trim()) ? s.language : __extractAudioLanguages(s.title, s.name);
+      var sizeInfo = __extractSizeFromStream(s);
+      normalized.push({
+        stream: Object.assign({}, s, {
+          url: cleanUrl,
+          quality: qLabel,
+          size: sizeInfo.sizeLabel,
+          language: lang || undefined
+        }),
+        rank: rank,
+        serverRank: __serverPriority(s.name, s.title),
+        sizeBytes: sizeInfo.sizeBytes,
+        origName: String(s.name || s.provider || "Stream")
       });
+    }
 
-    normalized.sort(function (a, b) {
-      if (b.rank !== a.rank) return b.rank - a.rank;
-      if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
-      return b.sizeBytes - a.sizeBytes;
-    });
+    if (normalized.length === 0) return [];
+    normalized.sort(__compareNormalized);
 
-    if (settings.verifyLinks && normalized.length > 0) {
-      var checks = await Promise.all(normalized.map(function (item) {
-        return __verifyUrl(item.stream.url, item.stream.headers, 5000, item.sizeBytes <= 0);
-      }));
+    if (settings.verifyLinks) {
+      var probeCache = {};
+      var checks = await __mapWithConcurrency(normalized, __VERIFY_CONCURRENCY, function (item) {
+        var urlKey = item.stream.url;
+        if (!probeCache[urlKey]) {
+          probeCache[urlKey] = __verifyUrl(urlKey, item.stream.headers, 5000, item.sizeBytes <= 0);
+        }
+        return probeCache[urlKey];
+      });
+      var anySizeUpdated = false;
       normalized = normalized.filter(function (item, idx) {
         if (!checks[idx] || !checks[idx].ok) return false;
         if (item.sizeBytes <= 0 && checks[idx].sizeBytes > 0) {
           item.sizeBytes = checks[idx].sizeBytes;
           item.stream.size = __formatSizeBytes(checks[idx].sizeBytes);
+          anySizeUpdated = true;
         }
         return true;
       });
-      normalized.sort(function (a, b) {
-        if (b.rank !== a.rank) return b.rank - a.rank;
-        if (b.serverRank !== a.serverRank) return b.serverRank - a.serverRank;
-        return b.sizeBytes - a.sizeBytes;
-      });
+      if (anySizeUpdated) normalized.sort(__compareNormalized);
     }
 
     if (settings.limitFileSize && normalized.length > 0) {
@@ -570,7 +654,7 @@ module.exports = { getStreams };
 
     return normalized.map(function (item, idx) {
       var prefix = "[" + String(idx + 1).padStart(2, "0") + "] ";
-      var cleanOrig = item.origName.replace(/^\[\d+\]\s*/, "");
+      var cleanOrig = item.origName.replace(__RANK_PREFIX_RE, "");
       return Object.assign({}, item.stream, {
         name: prefix + item.stream.quality + " \u2022 " + cleanOrig
       });

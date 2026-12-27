@@ -116,12 +116,19 @@ async function onSettings() {
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const fetchOptions = controller ? { ...options, signal: controller.signal } : options;
   let timerId;
   const timeoutPromise = new Promise((_, reject) => {
-    timerId = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    timerId = setTimeout(() => {
+      if (controller) {
+        try { controller.abort(); } catch (e) {}
+      }
+      reject(new Error(`Timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
   });
   try {
-    return await Promise.race([fetch(url, options), timeoutPromise]);
+    return await Promise.race([fetch(url, fetchOptions), timeoutPromise]);
   } finally {
     clearTimeout(timerId);
   }
@@ -258,13 +265,44 @@ function extractAudioLanguages(...inputs) {
 
 const MIN_SIZE_BYTES = 700 * 1024 * 1024;
 const MAX_SIZE_BYTES = 3 * 1024 * 1024 * 1024;
+const VERIFY_CONCURRENCY = 5;
+const MANIFEST_URL_RE = /\.(?:m3u8|mpd)(?:\?|$)/i;
+const CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
+const HTTP_URL_RE = /^https?:\/\//i;
+const PRESIGNED_GET_RE = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i;
+
+function isManifestResponse(url, ctype) {
+  const lower = String(ctype || "").toLowerCase();
+  return MANIFEST_URL_RE.test(url) || lower.includes("mpegurl") || lower.includes("dash+xml");
+}
+
+function cancelResponseBody(resp) {
+  if (resp && resp.body && typeof resp.body.cancel === "function") {
+    try { resp.body.cancel(); } catch (e) {}
+  }
+}
+
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit > 0 ? limit : 1, items.length);
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  const pool = [];
+  for (let i = 0; i < workerCount; i++) pool.push(runWorker());
+  await Promise.all(pool);
+  return results;
+}
 
 function extractContentLength(resp, method, url, ctype) {
-  const isHls = /\.m3u8(\?|$)/i.test(url) || String(ctype || "").toLowerCase().includes("mpegurl");
-  if (isHls) return 0;
+  if (isManifestResponse(url, ctype)) return 0;
   const cRange = resp.headers && resp.headers.get && resp.headers.get("content-range");
   if (cRange) {
-    const rm = String(cRange).match(/\/(\d+)\s*$/);
+    const rm = String(cRange).match(CONTENT_RANGE_TOTAL_RE);
     if (rm) {
       const total = parseInt(rm[1], 10);
       if (!isNaN(total) && total >= 1048576) return total;
@@ -281,7 +319,7 @@ function extractContentLength(resp, method, url, ctype) {
 }
 
 async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000, needSize = false) {
-  if (!url || !/^https?:\/\//i.test(url)) return { ok: false, sizeBytes: 0 };
+  if (!url || !HTTP_URL_RE.test(url)) return { ok: false, sizeBytes: 0 };
   const reqHeaders = {
     "User-Agent": HEADERS["User-Agent"],
     ...extraHeaders
@@ -291,27 +329,30 @@ async function verifyStreamUrl(url, extraHeaders = {}, timeoutMs = 5000, needSiz
     try {
       const resp = await fetchWithTimeout(url, { method, headers }, timeoutMs);
       const ctype = ((resp.headers && resp.headers.get && resp.headers.get("content-type")) || "").toLowerCase();
-      const isHls = /\.m3u8(\?|$)/i.test(url) || ctype.includes("mpegurl");
-      if (ctype.includes("text/html")) return { ok: false, retryGet: false, sizeBytes: 0, isHls };
-      if (resp.ok || resp.status === 206) {
-        return { ok: true, retryGet: false, sizeBytes: extractContentLength(resp, method, url, ctype), isHls };
+      const isManifest = isManifestResponse(url, ctype);
+      const ok = resp.ok || resp.status === 206;
+      const sizeBytes = ok ? extractContentLength(resp, method, url, ctype) : 0;
+      if (method === "GET") cancelResponseBody(resp);
+      if (ctype.includes("text/html")) return { ok: false, retryGet: false, sizeBytes: 0, isManifest };
+      if (ok) {
+        return { ok: true, retryGet: false, sizeBytes, isManifest };
       }
       return {
         ok: false,
         retryGet: method === "HEAD" && (resp.status === 400 || resp.status === 403 || resp.status === 405 || resp.status === 501),
         sizeBytes: 0,
-        isHls
+        isManifest
       };
     } catch (e) {
-      return { ok: false, retryGet: false, sizeBytes: 0, isHls: false };
+      return { ok: false, retryGet: false, sizeBytes: 0, isManifest: false };
     }
   }
 
-  const isPreSignedGet = /X-Amz-Signature=|r2\.cloudflarestorage\.com/i.test(url);
+  const isPreSignedGet = PRESIGNED_GET_RE.test(url);
   if (!isPreSignedGet) {
     const headRes = await probe("HEAD", reqHeaders);
     if (headRes.ok) {
-      if (needSize && !headRes.sizeBytes && !headRes.isHls) {
+      if (needSize && !headRes.sizeBytes && !headRes.isManifest) {
         const rangeFill = await probe("GET", { ...reqHeaders, Range: "bytes=0-1" });
         return { ok: true, sizeBytes: rangeFill.sizeBytes || 0 };
       }
@@ -921,7 +962,7 @@ async function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episode
         continue;
       }
 
-      const extractedNested = await Promise.all(jobs.map(async (job) => {
+      const extractedNested = await mapWithConcurrency(jobs, VERIFY_CONCURRENCY, async (job) => {
         const dest = await resolveRedirectDest(job.href, settings.hublinksUrl);
         if (!dest) return [];
         if (job.kind === "filepress" || /filebee\.xyz|filepress\./i.test(dest)) {
@@ -934,12 +975,14 @@ async function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episode
           return await extractPixel(dest, job.quality, job.lang, settings.hublinksUrl);
         }
         return [];
-      }));
+      });
 
       const seenUrl = new Set();
       let candStreams = extractedNested.flat().filter((s) => {
-        if (!s || !s.url || seenUrl.has(s.url)) return false;
-        seenUrl.add(s.url);
+        const cleanUrl = String((s && s.url) || "").trim();
+        if (!cleanUrl || seenUrl.has(cleanUrl)) return false;
+        seenUrl.add(cleanUrl);
+        s.url = cleanUrl;
         return isQualityAllowed(s.quality, settings);
       });
 
@@ -951,20 +994,30 @@ async function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episode
       });
 
       if (settings.verifyLinks && candStreams.length > 0) {
-        const checks = await Promise.all(candStreams.map((s) => verifyStreamUrl(s.url, s.headers || {}, 5000, !s.size)));
+        const probeCache = {};
+        const checks = await mapWithConcurrency(candStreams, VERIFY_CONCURRENCY, (s) => {
+          if (!probeCache[s.url]) {
+            probeCache[s.url] = verifyStreamUrl(s.url, s.headers || {}, 5000, !s.size);
+          }
+          return probeCache[s.url];
+        });
+        let anySizeUpdated = false;
         candStreams = candStreams.filter((s, i) => {
           if (!checks[i] || !checks[i].ok) return false;
           if (!s.size && checks[i].sizeBytes > 0) {
             s.size = checks[i].sizeBytes;
+            anySizeUpdated = true;
           }
           return true;
         });
-        candStreams.sort((a, b) => {
-          if (b.quality !== a.quality) return b.quality - a.quality;
-          const pDiff = serverPriority(b.source) - serverPriority(a.source);
-          if (pDiff !== 0) return pDiff;
-          return (b.size || 0) - (a.size || 0);
-        });
+        if (anySizeUpdated) {
+          candStreams.sort((a, b) => {
+            if (b.quality !== a.quality) return b.quality - a.quality;
+            const pDiff = serverPriority(b.source) - serverPriority(a.source);
+            if (pDiff !== 0) return pDiff;
+            return (b.size || 0) - (a.size || 0);
+          });
+        }
       }
 
       if (candStreams.length > 0) {
